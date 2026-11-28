@@ -10,6 +10,12 @@ The AtomVM LedStrip library is only supported on the ESP32 platform.
 - **RGBW LED support** (SK6812) - 32-bit color with dedicated white channel (4 bytes per pixel)
 - **Global brightness control** - Efficient brightness scaling applied at refresh time
 - **Multiple color spaces** - RGB, RGBW, and HSV
+- **Asynchronous refresh** - `refresh_async/1` + `refresh_async_done/1` overlap transmission with CPU work; `render_rgb_async/2,3` / `render_rgbw_async/2,3` combine this with packed-binary rendering
+- **Runtime GPIO switching** - `switch_gpio/2,3` (RMT backend, ESP-IDF >= 5.4.2)
+- **LED models** - WS2812, SK6812, WS2811 and WS2816 timings
+
+> **Requirement:** this component requires ESP-IDF **>= 5.2** and pulls in
+> `espressif/led_strip` `^3.1.1` (see `idf_component.yml`).
 
 ## Build Instructions
 
@@ -51,8 +57,11 @@ Use the `led_strip:start/3` function to initialize a LED strip instance with non
 | Key | Type | Default | Description |
 | ----- | ----- | ------| ----|
 | `led_type` | `rgb \| rgbw` | `rgb` | LED strip type. Use `rgbw` for SK6812 RGBW strips. |
+| `led_model` | `ws2812 \| sk6812 \| ws2811 \| ws2816` | `ws2812` | LED chip timing model. Choose the chip your strip uses so the driver emits the right bit timings. |
+| `color_order` | `default \| grb \| rgb \| grbw \| rgbw` | `default` | Order of the color components in each pixel. `default` selects GRB for RGB strips and GRBW for RGBW strips. `grb`/`rgb` are only valid with `led_type => rgb`; `grbw`/`rgbw` are only valid with `led_type => rgbw`. |
+| `invert_out` | `boolean()` | `false` | Invert the output signal (useful with inverting level shifters). |
 | `timeout`   | `non_neg_integer()` | 100 | Timeout (in milliseconds) used internally when communicating with the LED strip |
-| `channel`   | `channel_0 \| channel_1 \| channel_2 \| channel_3` | `channel_0` | Legacy option, ignored in ESP-IDF 5.x |
+| `channel`   | `channel_0 \| channel_1 \| channel_2 \| channel_3` | `channel_0` | Legacy option, ignored with ESP-IDF >= 5.2 |
 
 For example, to use an RGBW strip:
 
@@ -61,6 +70,17 @@ For example, to use an RGBW strip:
     NumPixels = 4,
     {ok, LedStrip} = led_strip:start(Pin, NumPixels, #{led_type => rgbw}),
     ...
+
+Or to select a specific LED model and color order:
+
+    %% erlang
+    %% SK6812 timings with an RGB (not GRB) component order and inverted output
+    {ok, LedStrip} = led_strip:start(18, 4, #{
+        led_type => rgbw,
+        led_model => sk6812,
+        color_order => rgbw,
+        invert_out => true
+    }),
 
 Or in Elixir with a keyword list:
 
@@ -111,7 +131,7 @@ Each strip is completely independent:
 
 RMT channels are automatically allocated by ESP-IDF when you call `led_strip:start`. If no channels are available, start will return an error.
 
-> **Note:** The `channel` option in `led_strip:start/3` is legacy and ignored in ESP-IDF 5.x. Channel allocation is now automatic.
+> **Note:** The `channel` option in `led_strip:start/3` is legacy and ignored with ESP-IDF >= 5.2. Channel allocation is now automatic.
 
 ### Clearing pixels
 
@@ -187,7 +207,7 @@ HSV values and their ranges are summarized in the following table:
 
 | Parameter | Range | Description |
 | ----- | ----- | ------|
-| hue   | `0..259` | Pixel hue, expressed as degrees of rotation around a circle, starting with red at 0 degrees, green at 120 degrees, and blue at 240 degrees. |
+| hue   | `0..359` | Pixel hue, expressed as degrees of rotation around a circle, starting with red at 0 degrees, green at 120 degrees, and blue at 240 degrees. |
 | saturation | `0..100` | Color saturation, as a percentage, with 0 being all white, and 100 maximum color saturation. |
 | value | `0..100` | Value, as a percentage, with 0 being all dark, and 100 maximum brightness. |
 
@@ -206,7 +226,7 @@ Or in Elixir:
 
 | Parameter | Range | Description |
 | ----- | ----- | ------|
-| hue   | `0..259` | Pixel hue (same as HSV) |
+| hue   | `0..359` | Pixel hue (same as HSV) |
 | saturation | `0..100` | Color saturation (same as HSV) |
 | value | `0..100` | Value/brightness of RGB LEDs (same as HSV) |
 | white | `0..255` | Value of the dedicated white LED |
@@ -336,6 +356,70 @@ Use the `led_strip:refresh/1` function to ref refresh all the pixels in the LED 
 
 Refreshing the LED strip will manifest any changes made via any previous `set_pixel_*` operations (see above).
 
+### Asynchronous Refresh
+
+`led_strip:refresh/1` blocks the calling gen_server until the whole frame has been transmitted. For frames that take a while (long strips, slow clock rates), you can start the transmission with `led_strip:refresh_async/1` and defer the wait to `led_strip:refresh_async_done/1`, overlapping the transmission with CPU work that does not touch the strip:
+
+    %% erlang
+    ok = led_strip:set_pixels_rgb(LedStrip, Colors),
+    ok = led_strip:refresh_async(LedStrip),
+    %% ... do CPU work here (do NOT modify the strip) ...
+    ok = led_strip:refresh_async_done(LedStrip).
+
+Or in Elixir:
+
+    # elixir
+    :ok = :led_strip.refresh_async(led_strip)
+    # ... work ...
+    :ok = :led_strip.refresh_async_done(led_strip)
+
+> **Important:** the ESP-IDF driver does not have a double buffer yet. The pixel buffer is shared with the in-flight transmission, so you must **not** modify any pixel values (or set brightness) until `refresh_async_done/1` returns. The only gain for now is that the waiting can be deferred and overlapped with unrelated work.
+
+`refresh_async/1` returns `{error, not_supported}` if the selected backend does not support asynchronous refresh, and `{error, invalid_state}` if another transaction is already in progress. `refresh_async_done/1` returns `{error, invalid_state}` if there is no refresh in flight.
+
+### Asynchronous Rendering
+
+`led_strip:render_rgb_async/2,3` and `led_strip:render_rgbw_async/2,3` combine the packed-binary fast path (see [Rendering from a Binary](#rendering-from-a-binary-set--refresh-in-one-call)) with asynchronous refresh: the pixels are set from the binary and the transmission is started in a single gen_server call, without waiting for it to complete.
+
+This is the recommended pattern for animation loops that update the whole strip every frame — render the current frame, compute the next one while it is being transmitted, then wait before rendering again:
+
+    %% erlang
+    loop(LedStrip, Frame) ->
+        Bin = next_frame(Frame),               %% <<R,G,B, R,G,B, ...>>
+        ok = led_strip:render_rgb_async(LedStrip, Bin),
+        Next = compute_next_frame(Frame),      %% CPU work; do NOT touch the strip
+        ok = led_strip:refresh_async_done(LedStrip),
+        loop(LedStrip, Next).
+
+For RGBW strips use `render_rgbw_async/2` (or `/3` with an offset), which accepts `<<R,G,B,W, ...>>` binaries:
+
+    %% erlang
+    ok = led_strip:render_rgbw_async(LedStrip, BinW).
+
+Or in Elixir:
+
+    # elixir
+    :ok = :led_strip.render_rgb_async(led_strip, bin)
+    # ... compute the next frame ...
+    :ok = :led_strip.refresh_async_done(led_strip)
+
+> **Important:** because the driver has no double buffer yet, you must call `refresh_async_done/1` before the next `render_*` call or any other pixel update. `render_rgbw_async/2,3` returns `{error, not_supported}` on an RGB strip; both functions return `{error, not_supported}` if the backend does not support asynchronous refresh and `{error, invalid_state}` if another transaction is already in flight.
+
+### Switching GPIO
+
+`led_strip:switch_gpio/2,3` moves an already-initialized strip to a different GPIO pin, without stopping and restarting the gen_server:
+
+    %% erlang
+    ok = led_strip:switch_gpio(LedStrip, 19).          %% move to GPIO 19
+    ok = led_strip:switch_gpio(LedStrip, 19, true).    %% move to GPIO 19 and invert output
+
+Or in Elixir:
+
+    # elixir
+    :ok = :led_strip.switch_gpio(led_strip, 19, true)
+
+> **Note:** this is only supported by the RMT backend and requires ESP-IDF **>= 5.4.2**; otherwise `{error, not_supported}` is returned. `{error, invalid_state}` is returned if a transmission is in progress. On success the strip's stored pin is updated, so subsequent operations (including `switch_gpio/2,3`) refer to the new pin.
+
 ### Brightness Control
 
 Use the `led_strip:set_brightness/2` function to set the global brightness for the strip. Brightness is a value from 0 (off) to 255 (full brightness).
@@ -450,17 +534,21 @@ from the top level of the `atomvm_led_strip` source tree.  Output is written to 
 
 The following optimizations have been identified but not yet implemented. They could further improve performance on resource-constrained hardware:
 
-#### Asynchronous Operations
+#### Fire-and-Forget Operations
 
-Add `gen_server:cast` versions of operations for fire-and-forget scenarios where the caller doesn't need to wait for completion:
+Add `gen_server:cast` versions of operations for scenarios where the caller doesn't need to wait for completion:
 
 ```erlang
 %% Current (blocking)
 ok = led_strip:refresh(Strip).
 
-%% Potential future API (non-blocking)  
-ok = led_strip:refresh_async(Strip).
+%% Deferred wait (implemented): start transmission, wait later
+ok = led_strip:refresh_async(Strip),
+%% ... unrelated CPU work ...
+ok = led_strip:refresh_async_done(Strip).
 ```
+
+The non-blocking `refresh_async/1` + `refresh_async_done/1` pair is now implemented (see [Asynchronous Refresh](#asynchronous-refresh)). The remaining gap is a true fire-and-forget mode that does not require a completion call; that needs a double buffer in the driver (see below).
 
 #### Dirty NIF for Refresh
 

@@ -24,6 +24,7 @@ extern "C" {
 #endif
 
 #include "esp_err.h"
+#include <stdbool.h>
 #include <stdint.h>
 
 /**
@@ -38,6 +39,8 @@ struct avm_led_strip_s {
     esp_err_t (*set_pixel)(avm_led_strip_t *strip, uint32_t index, uint32_t red, uint32_t green, uint32_t blue);
     esp_err_t (*set_pixel_rgbw)(avm_led_strip_t *strip, uint32_t index, uint32_t red, uint32_t green, uint32_t blue, uint32_t white);
     esp_err_t (*refresh)(avm_led_strip_t *strip, uint32_t timeout_ms);
+    esp_err_t (*refresh_async)(avm_led_strip_t *strip);
+    esp_err_t (*refresh_async_done)(avm_led_strip_t *strip);
     esp_err_t (*clear)(avm_led_strip_t *strip, uint32_t timeout_ms);
     esp_err_t (*del)(avm_led_strip_t *strip);
     esp_err_t (*set_brightness)(avm_led_strip_t *strip, uint8_t brightness);
@@ -46,6 +49,9 @@ struct avm_led_strip_s {
     esp_err_t (*fill_rgbw)(avm_led_strip_t *strip, uint32_t red, uint32_t green, uint32_t blue, uint32_t white);
     esp_err_t (*render_rgb)(avm_led_strip_t *strip, uint32_t offset, const uint8_t *data, uint32_t count);
     esp_err_t (*render_rgbw)(avm_led_strip_t *strip, uint32_t offset, const uint8_t *data, uint32_t count);
+    esp_err_t (*render_rgb_async)(avm_led_strip_t *strip, uint32_t offset, const uint8_t *data, uint32_t count);
+    esp_err_t (*render_rgbw_async)(avm_led_strip_t *strip, uint32_t offset, const uint8_t *data, uint32_t count);
+    esp_err_t (*switch_gpio)(avm_led_strip_t *strip, int new_gpio_num, bool invert_output);
 };
 
 /**
@@ -57,13 +63,37 @@ typedef enum {
 } avm_led_strip_type_t;
 
 /**
+ * @brief LED Strip Model (timing characteristics of the LED chip)
+ */
+typedef enum {
+    AVM_LED_MODEL_WS2812 = 0,  /*!< WS2812 (default) */
+    AVM_LED_MODEL_SK6812 = 1,  /*!< SK6812 */
+    AVM_LED_MODEL_WS2811 = 2,  /*!< WS2811 */
+    AVM_LED_MODEL_WS2816 = 3,  /*!< WS2816 */
+} avm_led_model_t;
+
+/**
+ * @brief Order of color components in each pixel
+ */
+typedef enum {
+    AVM_COLOR_ORDER_DEFAULT = 0,  /*!< Default: GRB (RGB strips) or GRBW (RGBW strips) */
+    AVM_COLOR_ORDER_GRB = 1,      /*!< Green, Red, Blue */
+    AVM_COLOR_ORDER_RGB = 2,      /*!< Red, Green, Blue */
+    AVM_COLOR_ORDER_GRBW = 3,     /*!< Green, Red, Blue, White */
+    AVM_COLOR_ORDER_RGBW = 4,     /*!< Red, Green, Blue, White */
+} avm_color_order_t;
+
+/**
  * @brief AtomVM LED Strip Configuration
  */
 typedef struct {
-    uint32_t max_leds;           /*!< Maximum LEDs in a single strip */
-    int gpio_num;                /*!< GPIO number */
-    uint8_t brightness;          /*!< Global brightness (0-255), default 255 */
+    uint32_t max_leds;             /*!< Maximum LEDs in a single strip */
+    int gpio_num;                  /*!< GPIO number */
+    uint8_t brightness;            /*!< Global brightness (0-255), default 255 */
     avm_led_strip_type_t led_type; /*!< LED type (RGB or RGBW), default RGB */
+    avm_led_model_t led_model;     /*!< LED model (timing), default WS2812 */
+    avm_color_order_t color_order; /*!< Color component order, default GRB/GRBW */
+    bool invert_out;               /*!< Invert the output signal, default false */
 } avm_led_strip_config_t;
 
 /**
