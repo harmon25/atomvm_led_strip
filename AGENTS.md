@@ -14,7 +14,7 @@ WS2812/SK6812 LED strips on ESP32. It is consumed two ways:
 - **C Nif** (`nifs/atomvm_led_strip.c`, `nifs/led_strip_driver.c`): built as an
   ESP-IDF component. Registered via `CMakeLists.txt` (IDF 5.x) and
   `component.mk` (legacy IDF 4.x). Requires ESP-IDF 5.x per `idf_component.yml`.
-  Depends on the `espressif/led_strip` component (^3.0.2) and AtomVM's
+  Depends on the `espressif/led_strip` component (^3.1.1) and AtomVM's
   `libatomvm`/`avm_sys`.
 
 The Erlang side and C side are versioned/developed together but built

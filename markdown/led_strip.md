@@ -10,7 +10,7 @@ The AtomVM LedStrip library is only supported on the ESP32 platform.
 - **RGBW LED support** (SK6812) - 32-bit color with dedicated white channel (4 bytes per pixel)
 - **Global brightness control** - Efficient brightness scaling applied at refresh time
 - **Multiple color spaces** - RGB, RGBW, and HSV
-- **Asynchronous refresh** - `refresh_async/1` + `refresh_async_done/1` overlap transmission with CPU work
+- **Asynchronous refresh** - `refresh_async/1` + `refresh_async_done/1` overlap transmission with CPU work; `render_rgb_async/2,3` / `render_rgbw_async/2,3` combine this with packed-binary rendering
 - **Runtime GPIO switching** - `switch_gpio/2,3` (RMT backend, ESP-IDF >= 5.4.2)
 - **LED models** - WS2812, SK6812, WS2811 and WS2816 timings
 
@@ -376,6 +376,34 @@ Or in Elixir:
 > **Important:** the ESP-IDF driver does not have a double buffer yet. The pixel buffer is shared with the in-flight transmission, so you must **not** modify any pixel values (or set brightness) until `refresh_async_done/1` returns. The only gain for now is that the waiting can be deferred and overlapped with unrelated work.
 
 `refresh_async/1` returns `{error, not_supported}` if the selected backend does not support asynchronous refresh, and `{error, invalid_state}` if another transaction is already in progress. `refresh_async_done/1` returns `{error, invalid_state}` if there is no refresh in flight.
+
+### Asynchronous Rendering
+
+`led_strip:render_rgb_async/2,3` and `led_strip:render_rgbw_async/2,3` combine the packed-binary fast path (see [Rendering from a Binary](#rendering-from-a-binary-set--refresh-in-one-call)) with asynchronous refresh: the pixels are set from the binary and the transmission is started in a single gen_server call, without waiting for it to complete.
+
+This is the recommended pattern for animation loops that update the whole strip every frame — render the current frame, compute the next one while it is being transmitted, then wait before rendering again:
+
+    %% erlang
+    loop(LedStrip, Frame) ->
+        Bin = next_frame(Frame),               %% <<R,G,B, R,G,B, ...>>
+        ok = led_strip:render_rgb_async(LedStrip, Bin),
+        Next = compute_next_frame(Frame),      %% CPU work; do NOT touch the strip
+        ok = led_strip:refresh_async_done(LedStrip),
+        loop(LedStrip, Next).
+
+For RGBW strips use `render_rgbw_async/2` (or `/3` with an offset), which accepts `<<R,G,B,W, ...>>` binaries:
+
+    %% erlang
+    ok = led_strip:render_rgbw_async(LedStrip, BinW).
+
+Or in Elixir:
+
+    # elixir
+    :ok = :led_strip.render_rgb_async(led_strip, bin)
+    # ... compute the next frame ...
+    :ok = :led_strip.refresh_async_done(led_strip)
+
+> **Important:** because the driver has no double buffer yet, you must call `refresh_async_done/1` before the next `render_*` call or any other pixel update. `render_rgbw_async/2,3` returns `{error, not_supported}` on an RGB strip; both functions return `{error, not_supported}` if the backend does not support asynchronous refresh and `{error, invalid_state}` if another transaction is already in flight.
 
 ### Switching GPIO
 

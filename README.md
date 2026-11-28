@@ -9,7 +9,7 @@ This AtomVM Erlang library and Nif can be used to control WS2812 and SK6812 LED 
 - **Global brightness control** - Efficient brightness scaling (0-255) applied at refresh time
 - **Multiple color spaces** - RGB, RGBW, HSV, and HSVW
 - **Batch operations** - Fill entire strip or set multiple pixels in a single call
-- **Binary rendering** - `render_rgb`/`render_rgbw` combine set + refresh in one call with packed binary input (fastest path for per-frame animation)
+- **Binary rendering** - `render_rgb`/`render_rgbw` combine set + refresh in one call with packed binary input (fastest path for per-frame animation); `render_rgb_async`/`render_rgbw_async` combine them with async refresh
 - **Multiple strips** - Drive multiple LED strips simultaneously on different GPIO pins
 - **Asynchronous refresh** - `refresh_async`/`refresh_async_done` overlap transmission with CPU work
 - **Runtime GPIO switching** - `switch_gpio` moves a strip to another pin without restarting
@@ -153,6 +153,35 @@ ok = led_strip:refresh_async_done(LedStrip).
 > `{error, not_supported}` if the backend does not support async refresh and
 > `{error, invalid_state}` if a transaction is already in flight.
 
+### Asynchronous Render (fastest animation path)
+
+`render_rgb_async/2,3` and `render_rgbw_async/2,3` combine the packed-binary
+fast path with asynchronous refresh: they set the pixels from a binary and
+start the transmission in one `gen_server` call, without waiting for it to
+finish. Compute the next frame while the current one is being pushed, then
+wait with `refresh_async_done/1` before rendering again:
+
+```erlang
+loop(LedStrip, Frame) ->
+    Bin = next_frame(Frame),               %% <<R,G,B, R,G,B, ...>>
+    ok = led_strip:render_rgb_async(LedStrip, Bin),
+    Next = compute_next_frame(Frame),      %% CPU work, don't touch the strip
+    ok = led_strip:refresh_async_done(LedStrip),
+    loop(LedStrip, Next).
+```
+
+```elixir
+# Elixir
+:ok = :led_strip.render_rgb_async(led_strip, bin)
+# ... compute the next frame ...
+:ok = :led_strip.refresh_async_done(led_strip)
+```
+
+> **Note:** as with `refresh_async/1`, there is no double buffer yet, so you
+> must call `refresh_async_done/1` before the next `render_*` call or any
+> other pixel update. `render_rgbw_async/2,3` returns
+> `{error, not_supported}` on an RGB strip.
+
 ### Switching GPIO
 
 `switch_gpio/2,3` moves an existing strip to another GPIO pin at runtime
@@ -230,6 +259,10 @@ loop(LedStrip, Index, Hue, DelayMs) ->
 | `render_rgb(LedStrip, Offset, Binary)` | Like `render_rgb/2` starting at `Offset` |
 | `render_rgbw(LedStrip, Binary)` | Set pixels from packed `<<R,G,B,W,...>>` binary and refresh (SK6812 only) |
 | `render_rgbw(LedStrip, Offset, Binary)` | Like `render_rgbw/2` starting at `Offset` |
+| `render_rgb_async(LedStrip, Binary)` | Set pixels from packed `<<R,G,B,...>>` binary and start an async refresh |
+| `render_rgb_async(LedStrip, Offset, Binary)` | Like `render_rgb_async/2` starting at `Offset` |
+| `render_rgbw_async(LedStrip, Binary)` | Set pixels from packed `<<R,G,B,W,...>>` binary and start an async refresh (SK6812 only) |
+| `render_rgbw_async(LedStrip, Offset, Binary)` | Like `render_rgbw_async/2` starting at `Offset` |
 
 ### Brightness Functions
 

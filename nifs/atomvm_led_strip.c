@@ -16,6 +16,7 @@
 //
 
 #include <stdlib.h>
+#include <stdint.h>
 
 #include <atomvm_led_strip.h>
 #include <context.h>
@@ -684,10 +685,8 @@ static term nif_set_pixels_rgbw(Context *ctx, int argc, term argv[])
 }
 
 
-static term nif_render_rgb(Context *ctx, int argc, term argv[])
+static term render_rgb_common(Context *ctx, term argv[], bool async)
 {
-    UNUSED(argc);
-
     term handle = argv[0];
     VALIDATE_VALUE(handle, term_is_binary);
     term offset_term = argv[1];
@@ -697,6 +696,16 @@ static term nif_render_rgb(Context *ctx, int argc, term argv[])
 
     avm_led_strip_t *strip = (avm_led_strip_t *) binary_to_ptr(handle);
     avm_int_t offset = term_to_int(offset_term);
+    if (offset < 0 || (uint64_t) offset > UINT32_MAX) {
+        TRACE("render_rgb: offset %i out of range\n", offset);
+        if (UNLIKELY(memory_ensure_free(ctx, 3) != MEMORY_GC_OK)) {
+            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+        }
+        term error_tuple = term_alloc_tuple(2, &ctx->heap);
+        term_put_tuple_element(error_tuple, 0, ERROR_ATOM);
+        term_put_tuple_element(error_tuple, 1, BADARG_ATOM);
+        return error_tuple;
+    }
 
     size_t size = term_binary_size(data_term);
     if (size % 3 != 0) {
@@ -712,7 +721,9 @@ static term nif_render_rgb(Context *ctx, int argc, term argv[])
     uint32_t count = (uint32_t)(size / 3);
     const uint8_t *data = (const uint8_t *) term_binary_data(data_term);
 
-    esp_err_t err = strip->render_rgb(strip, offset, data, count);
+    esp_err_t err = async
+        ? strip->render_rgb_async(strip, offset, data, count)
+        : strip->render_rgb(strip, offset, data, count);
     if (err != ESP_OK) {
         TRACE("render_rgb failed.  err=%i\n", err);
         return led_strip_error(ctx, err);
@@ -722,10 +733,24 @@ static term nif_render_rgb(Context *ctx, int argc, term argv[])
 }
 
 
-static term nif_render_rgbw(Context *ctx, int argc, term argv[])
+static term nif_render_rgb(Context *ctx, int argc, term argv[])
 {
     UNUSED(argc);
 
+    return render_rgb_common(ctx, argv, false);
+}
+
+
+static term nif_render_rgb_async(Context *ctx, int argc, term argv[])
+{
+    UNUSED(argc);
+
+    return render_rgb_common(ctx, argv, true);
+}
+
+
+static term render_rgbw_common(Context *ctx, term argv[], bool async)
+{
     term handle = argv[0];
     VALIDATE_VALUE(handle, term_is_binary);
     term offset_term = argv[1];
@@ -735,6 +760,16 @@ static term nif_render_rgbw(Context *ctx, int argc, term argv[])
 
     avm_led_strip_t *strip = (avm_led_strip_t *) binary_to_ptr(handle);
     avm_int_t offset = term_to_int(offset_term);
+    if (offset < 0 || (uint64_t) offset > UINT32_MAX) {
+        TRACE("render_rgbw: offset %i out of range\n", offset);
+        if (UNLIKELY(memory_ensure_free(ctx, 3) != MEMORY_GC_OK)) {
+            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+        }
+        term error_tuple = term_alloc_tuple(2, &ctx->heap);
+        term_put_tuple_element(error_tuple, 0, ERROR_ATOM);
+        term_put_tuple_element(error_tuple, 1, BADARG_ATOM);
+        return error_tuple;
+    }
 
     size_t size = term_binary_size(data_term);
     if (size % 4 != 0) {
@@ -750,13 +785,31 @@ static term nif_render_rgbw(Context *ctx, int argc, term argv[])
     uint32_t count = (uint32_t)(size / 4);
     const uint8_t *data = (const uint8_t *) term_binary_data(data_term);
 
-    esp_err_t err = strip->render_rgbw(strip, offset, data, count);
+    esp_err_t err = async
+        ? strip->render_rgbw_async(strip, offset, data, count)
+        : strip->render_rgbw(strip, offset, data, count);
     if (err != ESP_OK) {
         TRACE("render_rgbw failed.  err=%i\n", err);
         return led_strip_error(ctx, err);
     }
     TRACE("Rendered %u RGBW pixels from binary at offset %i\n", (unsigned)count, offset);
     return OK_ATOM;
+}
+
+
+static term nif_render_rgbw(Context *ctx, int argc, term argv[])
+{
+    UNUSED(argc);
+
+    return render_rgbw_common(ctx, argv, false);
+}
+
+
+static term nif_render_rgbw_async(Context *ctx, int argc, term argv[])
+{
+    UNUSED(argc);
+
+    return render_rgbw_common(ctx, argv, true);
 }
 
 
@@ -883,6 +936,16 @@ static const struct Nif render_rgbw_nif =
     .base.type = NIFFunctionType,
     .nif_ptr = nif_render_rgbw
 };
+static const struct Nif render_rgb_async_nif =
+{
+    .base.type = NIFFunctionType,
+    .nif_ptr = nif_render_rgb_async
+};
+static const struct Nif render_rgbw_async_nif =
+{
+    .base.type = NIFFunctionType,
+    .nif_ptr = nif_render_rgbw_async
+};
 static const struct Nif tini_nif =
 {
     .base.type = NIFFunctionType,
@@ -981,6 +1044,14 @@ const struct Nif *atomvm_led_strip_get_nif(const char *nifname)
     if (strcmp("led_strip:nif_render_rgbw/3", nifname) == 0) {
         TRACE("Resolved platform nif %s ...\n", nifname);
         return &render_rgbw_nif;
+    }
+    if (strcmp("led_strip:nif_render_rgb_async/3", nifname) == 0) {
+        TRACE("Resolved platform nif %s ...\n", nifname);
+        return &render_rgb_async_nif;
+    }
+    if (strcmp("led_strip:nif_render_rgbw_async/3", nifname) == 0) {
+        TRACE("Resolved platform nif %s ...\n", nifname);
+        return &render_rgbw_async_nif;
     }
     if (strcmp("led_strip:nif_tini/2", nifname) == 0) {
         TRACE("Resolved platform nif %s ...\n", nifname);

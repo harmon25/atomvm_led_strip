@@ -57,6 +57,8 @@ static esp_err_t wrapper_fill(avm_led_strip_t *strip, uint32_t red, uint32_t gre
 static esp_err_t wrapper_fill_rgbw(avm_led_strip_t *strip, uint32_t red, uint32_t green, uint32_t blue, uint32_t white);
 static esp_err_t wrapper_render_rgb(avm_led_strip_t *strip, uint32_t offset, const uint8_t *data, uint32_t count);
 static esp_err_t wrapper_render_rgbw(avm_led_strip_t *strip, uint32_t offset, const uint8_t *data, uint32_t count);
+static esp_err_t wrapper_render_rgb_async(avm_led_strip_t *strip, uint32_t offset, const uint8_t *data, uint32_t count);
+static esp_err_t wrapper_render_rgbw_async(avm_led_strip_t *strip, uint32_t offset, const uint8_t *data, uint32_t count);
 static esp_err_t wrapper_switch_gpio(avm_led_strip_t *strip, int new_gpio_num, bool invert_output);
 
 // Apply brightness to a color value
@@ -259,9 +261,9 @@ static esp_err_t wrapper_fill_rgbw(avm_led_strip_t *strip, uint32_t red, uint32_
     return ESP_OK;
 }
 
-static esp_err_t wrapper_render_rgb(avm_led_strip_t *strip, uint32_t offset, const uint8_t *data, uint32_t count)
+// Copy `count' packed RGB triplets from `data' into the strip (no refresh)
+static esp_err_t set_rgb_buffer(strip_wrapper_t *wrapper, uint32_t offset, const uint8_t *data, uint32_t count)
 {
-    strip_wrapper_t *wrapper = __containerof(strip, strip_wrapper_t, parent);
     uint8_t br = wrapper->brightness;
     uint8_t bpp = wrapper->bytes_per_pixel;
 
@@ -297,17 +299,12 @@ static esp_err_t wrapper_render_rgb(avm_led_strip_t *strip, uint32_t offset, con
         }
     }
 
-    return led_strip_refresh(wrapper->idf_strip);
+    return ESP_OK;
 }
 
-static esp_err_t wrapper_render_rgbw(avm_led_strip_t *strip, uint32_t offset, const uint8_t *data, uint32_t count)
+// Copy `count' packed RGBW quadruplets from `data' into the strip (no refresh)
+static esp_err_t set_rgbw_buffer(strip_wrapper_t *wrapper, uint32_t offset, const uint8_t *data, uint32_t count)
 {
-    strip_wrapper_t *wrapper = __containerof(strip, strip_wrapper_t, parent);
-
-    if (wrapper->led_type != AVM_LED_STRIP_RGBW) {
-        return ESP_ERR_NOT_SUPPORTED;
-    }
-
     uint8_t br = wrapper->brightness;
 
     for (uint32_t i = 0; i < count; i++) {
@@ -334,7 +331,63 @@ static esp_err_t wrapper_render_rgbw(avm_led_strip_t *strip, uint32_t offset, co
         }
     }
 
+    return ESP_OK;
+}
+
+static esp_err_t wrapper_render_rgb(avm_led_strip_t *strip, uint32_t offset, const uint8_t *data, uint32_t count)
+{
+    strip_wrapper_t *wrapper = __containerof(strip, strip_wrapper_t, parent);
+
+    esp_err_t err = set_rgb_buffer(wrapper, offset, data, count);
+    if (err != ESP_OK) {
+        return err;
+    }
+
     return led_strip_refresh(wrapper->idf_strip);
+}
+
+static esp_err_t wrapper_render_rgb_async(avm_led_strip_t *strip, uint32_t offset, const uint8_t *data, uint32_t count)
+{
+    strip_wrapper_t *wrapper = __containerof(strip, strip_wrapper_t, parent);
+
+    esp_err_t err = set_rgb_buffer(wrapper, offset, data, count);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    return led_strip_refresh_async(wrapper->idf_strip);
+}
+
+static esp_err_t wrapper_render_rgbw(avm_led_strip_t *strip, uint32_t offset, const uint8_t *data, uint32_t count)
+{
+    strip_wrapper_t *wrapper = __containerof(strip, strip_wrapper_t, parent);
+
+    if (wrapper->led_type != AVM_LED_STRIP_RGBW) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+
+    esp_err_t err = set_rgbw_buffer(wrapper, offset, data, count);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    return led_strip_refresh(wrapper->idf_strip);
+}
+
+static esp_err_t wrapper_render_rgbw_async(avm_led_strip_t *strip, uint32_t offset, const uint8_t *data, uint32_t count)
+{
+    strip_wrapper_t *wrapper = __containerof(strip, strip_wrapper_t, parent);
+
+    if (wrapper->led_type != AVM_LED_STRIP_RGBW) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+
+    esp_err_t err = set_rgbw_buffer(wrapper, offset, data, count);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    return led_strip_refresh_async(wrapper->idf_strip);
 }
 
 static esp_err_t wrapper_switch_gpio(avm_led_strip_t *strip, int new_gpio_num, bool invert_output)
@@ -550,6 +603,8 @@ avm_led_strip_t *avm_led_strip_new(const avm_led_strip_config_t *config)
     wrapper->parent.fill_rgbw = wrapper_fill_rgbw;
     wrapper->parent.render_rgb = wrapper_render_rgb;
     wrapper->parent.render_rgbw = wrapper_render_rgbw;
+    wrapper->parent.render_rgb_async = wrapper_render_rgb_async;
+    wrapper->parent.render_rgbw_async = wrapper_render_rgbw_async;
     wrapper->parent.switch_gpio = wrapper_switch_gpio;
     
     ESP_LOGI(TAG, "LED strip initialized: %lu LEDs, %s", 

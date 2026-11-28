@@ -45,13 +45,15 @@
     switch_gpio/2, switch_gpio/3, set_brightness/2, get_brightness/1,
     fill_rgb/4, fill_rgbw/5, fill_hsv/4, fill_hsvw/5, 
     set_pixels_rgb/2, set_pixels_rgb/3, set_pixels_rgbw/2, set_pixels_rgbw/3,
-    render_rgb/2, render_rgb/3, render_rgbw/2, render_rgbw/3
+    render_rgb/2, render_rgb/3, render_rgbw/2, render_rgbw/3,
+    render_rgb_async/2, render_rgb_async/3, render_rgbw_async/2, render_rgbw_async/3
 ]).
 -export([nif_init/7, nif_clear/2, nif_refresh/2, nif_refresh_async/1, nif_refresh_async_done/1,
          nif_switch_gpio/3, nif_set_pixel_hsv/5, nif_set_pixel_hsvw/6,
          nif_set_pixel_rgb/5, nif_set_pixel_rgbw/6, nif_tini/2, nif_set_brightness/2, 
          nif_get_brightness/1, nif_fill_rgb/5, nif_fill_rgbw/6, nif_fill_hsv/5, nif_fill_hsvw/6,
-         nif_set_pixels_rgb/3, nif_set_pixels_rgbw/3, nif_render_rgb/3, nif_render_rgbw/3]). %% internal nif APIs
+         nif_set_pixels_rgb/3, nif_set_pixels_rgbw/3, nif_render_rgb/3, nif_render_rgbw/3,
+         nif_render_rgb_async/3, nif_render_rgbw_async/3]). %% internal nif APIs
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 -behaviour(gen_server).
@@ -530,6 +532,90 @@ render_rgbw(LedStrip, Offset, Binary) when is_pid(LedStrip), is_integer(Offset),
 render_rgbw(_LedStrip, _Offset, _Binary) ->
     throw(badarg).
 
+%%-----------------------------------------------------------------------------
+%% @param   LedStrip        LedStrip instance
+%% @param   Binary          Binary of packed RGB pixels (`<<R,G,B, R,G,B, ...>>')
+%% @returns ok | {error, Reason}
+%% @doc     Set pixels from a packed binary and start an asynchronous refresh.
+%%
+%% Each consecutive 3 bytes in `Binary' set the RGB values of one pixel,
+%% starting at index 0. The binary length must be a multiple of 3.
+%%
+%% Like {@link render_rgb/2}, but the transmission is started without waiting
+%% for it to complete; use {@link refresh_async_done/1} to wait. This is the
+%% fastest path for per-frame animation: render the frame, compute the next
+%% one, then wait for the transmission before rendering again.
+%%
+%% Returns as soon as the transmission has been started. Because the driver
+%% has no double buffer yet, you must call {@link refresh_async_done/1} before
+%% the next `render_*' or pixel update. Returns `{error, not_supported}' if the
+%% backend does not support asynchronous refresh, and `{error, invalid_state}'
+%% if another transaction is already in progress.
+%% @end
+%%-----------------------------------------------------------------------------
+-spec render_rgb_async(LedStrip::led_strip(), Binary::binary()) -> ok | {error, Reason::term()}.
+render_rgb_async(LedStrip, Binary) ->
+    render_rgb_async(LedStrip, 0, Binary).
+
+%%-----------------------------------------------------------------------------
+%% @param   LedStrip        LedStrip instance
+%% @param   Offset          Starting pixel index (`0..NumPixels - 1')
+%% @param   Binary          Binary of packed RGB pixels (`<<R,G,B, R,G,B, ...>>')
+%% @returns ok | {error, Reason}
+%% @doc     Set pixels from a packed binary starting at offset and start an
+%%          asynchronous refresh.
+%%
+%% Like {@link render_rgb_async/2} but writes starting at `Offset'. The binary
+%% length must be a multiple of 3. Call {@link refresh_async_done/1} before the
+%% next `render_*' or pixel update.
+%% @end
+%%-----------------------------------------------------------------------------
+-spec render_rgb_async(LedStrip::led_strip(), Offset::non_neg_integer(), Binary::binary()) -> ok | {error, Reason::term()}.
+render_rgb_async(LedStrip, Offset, Binary) when is_pid(LedStrip), is_integer(Offset), Offset >= 0, is_binary(Binary) ->
+    gen_server:call(LedStrip, {render_rgb_async, Offset, Binary});
+render_rgb_async(_LedStrip, _Offset, _Binary) ->
+    throw(badarg).
+
+%%-----------------------------------------------------------------------------
+%% @param   LedStrip        LedStrip instance
+%% @param   Binary          Binary of packed RGBW pixels (`<<R,G,B,W, ...>>')
+%% @returns ok | {error, Reason}
+%% @doc     Set pixels from a packed binary and start an asynchronous refresh.
+%%
+%% Each consecutive 4 bytes in `Binary' set the RGBW values of one pixel,
+%% starting at index 0. The binary length must be a multiple of 4.
+%%
+%% Like {@link render_rgbw/2}, but the transmission is started without waiting
+%% for it to complete; use {@link refresh_async_done/1} to wait before the next
+%% `render_*' or pixel update. Returns `{error, not_supported}' if called on an
+%% RGB strip, and `{error, invalid_state}' if another transaction is in
+%% progress.
+%% @end
+%%-----------------------------------------------------------------------------
+-spec render_rgbw_async(LedStrip::led_strip(), Binary::binary()) -> ok | {error, Reason::term()}.
+render_rgbw_async(LedStrip, Binary) ->
+    render_rgbw_async(LedStrip, 0, Binary).
+
+%%-----------------------------------------------------------------------------
+%% @param   LedStrip        LedStrip instance
+%% @param   Offset          Starting pixel index (`0..NumPixels - 1')
+%% @param   Binary          Binary of packed RGBW pixels (`<<R,G,B,W, ...>>')
+%% @returns ok | {error, Reason}
+%% @doc     Set pixels from a packed binary starting at offset and start an
+%%          asynchronous refresh.
+%%
+%% Like {@link render_rgbw_async/2} but writes starting at `Offset'. The binary
+%% length must be a multiple of 4. Call {@link refresh_async_done/1} before the
+%% next `render_*' or pixel update. Returns `{error, not_supported}' on an RGB
+%% strip.
+%% @end
+%%-----------------------------------------------------------------------------
+-spec render_rgbw_async(LedStrip::led_strip(), Offset::non_neg_integer(), Binary::binary()) -> ok | {error, Reason::term()}.
+render_rgbw_async(LedStrip, Offset, Binary) when is_pid(LedStrip), is_integer(Offset), Offset >= 0, is_binary(Binary) ->
+    gen_server:call(LedStrip, {render_rgbw_async, Offset, Binary});
+render_rgbw_async(_LedStrip, _Offset, _Binary) ->
+    throw(badarg).
+
 %%
 %% gen_server API
 %%
@@ -598,6 +684,10 @@ handle_call({render_rgb, Offset, Binary}, _From, State) ->
     {reply, ?MODULE:nif_render_rgb(State#state.nif_handle, Offset, Binary), State};
 handle_call({render_rgbw, Offset, Binary}, _From, State) ->
     {reply, ?MODULE:nif_render_rgbw(State#state.nif_handle, Offset, Binary), State};
+handle_call({render_rgb_async, Offset, Binary}, _From, State) ->
+    {reply, ?MODULE:nif_render_rgb_async(State#state.nif_handle, Offset, Binary), State};
+handle_call({render_rgbw_async, Offset, Binary}, _From, State) ->
+    {reply, ?MODULE:nif_render_rgbw_async(State#state.nif_handle, Offset, Binary), State};
 handle_call(Request, _From, State) ->
     {reply, {error, {unknown_request, Request}}, State}.
 
@@ -785,6 +875,14 @@ nif_render_rgb(_NifHandle, _Offset, _Binary) ->
 
 %% @hidden
 nif_render_rgbw(_NifHandle, _Offset, _Binary) ->
+    throw(nif_error).
+
+%% @hidden
+nif_render_rgb_async(_NifHandle, _Offset, _Binary) ->
+    throw(nif_error).
+
+%% @hidden
+nif_render_rgbw_async(_NifHandle, _Offset, _Binary) ->
     throw(nif_error).
 
 %% @hidden
