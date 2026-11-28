@@ -23,14 +23,17 @@
 %% 24-bit color (RGB) or 32-bit color (RGBW for SK6812), using either a 
 %% Red-Green-Blue (RGB/RGBW) or Hue-Saturation-Value (HSV) color space.
 %%
-%% Global brightness control is supported (0-255).
+%% Global brightness control is supported (0-255); see {@link set_brightness/2}.
 %%
 %% Options:
 %% <ul>
 %%   <li>`led_type' - `rgb' (default) or `rgbw' for SK6812 RGBW strips</li>
-%%   <li>`brightness' - Global brightness 0-255 (default 255)</li>
+%%   <li>`led_model' - `ws2812' (default), `sk6812', `ws2811', or `ws2816'</li>
+%%   <li>`color_order' - `default' (default), `grb', `rgb', `grbw', or `rgbw';
+%%       the `grbw'/`rgbw' orders require `led_type' = `rgbw'</li>
+%%   <li>`invert_out' - `true' to invert the output signal (default `false')</li>
 %%   <li>`timeout' - Refresh timeout in ms (default 100)</li>
-%%   <li>`channel' - RMT channel (legacy, ignored in ESP-IDF 5.x)</li>
+%%   <li>`channel' - RMT channel (legacy, ignored with ESP-IDF >= 5.2)</li>
 %% </ul>
 %% @end
 %%-----------------------------------------------------------------------------
@@ -38,12 +41,14 @@
 
 -export([
     start/2, start/3, stop/1, clear/1, set_pixel_rgb/5, set_pixel_rgbw/6, set_pixel_hsv/5, 
-    set_pixel_hsvw/6, refresh/1, set_brightness/2, get_brightness/1,
+    set_pixel_hsvw/6, refresh/1, refresh_async/1, refresh_async_done/1,
+    switch_gpio/2, switch_gpio/3, set_brightness/2, get_brightness/1,
     fill_rgb/4, fill_rgbw/5, fill_hsv/4, fill_hsvw/5, 
     set_pixels_rgb/2, set_pixels_rgb/3, set_pixels_rgbw/2, set_pixels_rgbw/3,
     render_rgb/2, render_rgb/3, render_rgbw/2, render_rgbw/3
 ]).
--export([nif_init/4, nif_clear/2, nif_refresh/2, nif_set_pixel_hsv/5, nif_set_pixel_hsvw/6,
+-export([nif_init/7, nif_clear/2, nif_refresh/2, nif_refresh_async/1, nif_refresh_async_done/1,
+         nif_switch_gpio/3, nif_set_pixel_hsv/5, nif_set_pixel_hsvw/6,
          nif_set_pixel_rgb/5, nif_set_pixel_rgbw/6, nif_tini/2, nif_set_brightness/2, 
          nif_get_brightness/1, nif_fill_rgb/5, nif_fill_rgbw/6, nif_fill_hsv/5, nif_fill_hsvw/6,
          nif_set_pixels_rgb/3, nif_set_pixels_rgbw/3, nif_render_rgb/3, nif_render_rgbw/3]). %% internal nif APIs
@@ -56,6 +61,10 @@
 -type options() :: map() | proplists:proplist().
 -type channel() :: channel_0 | channel_1 | channel_2 | channel_3.
 -type led_type() :: rgb | rgbw.
+-type led_model() :: ws2812 | sk6812 | ws2811 | ws2816.
+-type color_order() :: default | grb | rgb | grbw | rgbw.
+
+-export_type([channel/0, led_type/0, led_model/0, color_order/0]).
 
 -type color() :: 0..255.
 -type brightness() :: 0..255.
@@ -65,7 +74,14 @@
 -type rgb_color() :: {color(), color(), color()}.
 -type rgbw_color() :: {color(), color(), color(), color()}.
 
--define(DEFAULT_OPTIONS, #{timeout => 100, channel => channel_0, led_type => rgb}).
+-define(DEFAULT_OPTIONS, #{
+    timeout => 100,
+    channel => channel_0,
+    led_type => rgb,
+    led_model => ws2812,
+    color_order => default,
+    invert_out => false
+}).
 
 -record(state, {
     pin :: pin(),
@@ -95,10 +111,12 @@ start(Pin, NumPixels) ->
 %% @end
 %%-----------------------------------------------------------------------------
 -spec start(Pin::pin(), NumPixels::non_neg_integer(), Options::options()) -> {ok, led_strip()} | {error, Reason::term()}.
-start(Pin, NumPixels, Options) ->
+start(Pin, NumPixels, Options) when is_integer(Pin), Pin >= 0, is_integer(NumPixels), NumPixels > 0 ->
     NormalizedOpts = normalize_options(Options),
     MergedOpts = maps:merge(?DEFAULT_OPTIONS, NormalizedOpts),
-    gen_server:start(?MODULE, [Pin, NumPixels, validate_options(MergedOpts)], []).
+    gen_server:start(?MODULE, [Pin, NumPixels, validate_options(MergedOpts)], []);
+start(_Pin, _NumPixels, _Options) ->
+    throw(badarg).
 
 %%-----------------------------------------------------------------------------
 %% @returns ok
@@ -130,6 +148,74 @@ clear(LedStrip) ->
 -spec refresh(LedStrip::led_strip()) -> ok | {error, Reason::term()}.
 refresh(LedStrip) ->
     gen_server:call(LedStrip, refresh).
+
+%%-----------------------------------------------------------------------------
+%% @param   LedStrip        LedStrip instance
+%% @returns ok | {error, Reason}
+%% @doc     Start an asynchronous refresh of the LED strip.
+%%
+%% Returns as soon as the transmission has been started. The caller may do
+%% other work that does not touch the strip, then call
+%% {@link refresh_async_done/1} to wait for the transmission to complete.
+%% Pixel values must not be modified until the refresh has completed.
+%%
+%% Returns `{error, not_supported}' if the selected backend does not support
+%% asynchronous refresh, and `{error, invalid_state}' if another transaction
+%% is already in progress.
+%% @end
+%%-----------------------------------------------------------------------------
+-spec refresh_async(LedStrip::led_strip()) -> ok | {error, Reason::term()}.
+refresh_async(LedStrip) when is_pid(LedStrip) ->
+    gen_server:call(LedStrip, refresh_async);
+refresh_async(_LedStrip) ->
+    throw(badarg).
+
+%%-----------------------------------------------------------------------------
+%% @param   LedStrip        LedStrip instance
+%% @returns ok | {error, Reason}
+%% @doc     Wait for a refresh started with {@link refresh_async/1} to complete.
+%%
+%% Returns `{error, invalid_state}' if there is no refresh in flight.
+%% @end
+%%-----------------------------------------------------------------------------
+-spec refresh_async_done(LedStrip::led_strip()) -> ok | {error, Reason::term()}.
+refresh_async_done(LedStrip) when is_pid(LedStrip) ->
+    gen_server:call(LedStrip, refresh_async_done);
+refresh_async_done(_LedStrip) ->
+    throw(badarg).
+
+%%-----------------------------------------------------------------------------
+%% @param   LedStrip        LedStrip instance
+%% @param   NewPin          new GPIO pin connected to the LED strip
+%% @returns ok | {error, Reason}
+%% @doc     Switch the LED strip to a different GPIO pin.
+%%
+%% The output signal is not inverted. See {@link switch_gpio/3}.
+%% Only the RMT backend supports this operation; `{error, not_supported}' is
+%% returned otherwise.
+%% @end
+%%-----------------------------------------------------------------------------
+-spec switch_gpio(LedStrip::led_strip(), NewPin::pin()) -> ok | {error, Reason::term()}.
+switch_gpio(LedStrip, NewPin) ->
+    switch_gpio(LedStrip, NewPin, false).
+
+%%-----------------------------------------------------------------------------
+%% @param   LedStrip        LedStrip instance
+%% @param   NewPin          new GPIO pin connected to the LED strip
+%% @param   InvertOutput    `true' to invert the output signal
+%% @returns ok | {error, Reason}
+%% @doc     Switch the LED strip to a different GPIO pin.
+%%
+%% Returns `{error, not_supported}' if the selected backend (or ESP-IDF
+%% version) does not support switching GPIOs, and `{error, invalid_state}' if
+%% a transmission is in progress.
+%% @end
+%%-----------------------------------------------------------------------------
+-spec switch_gpio(LedStrip::led_strip(), NewPin::pin(), InvertOutput::boolean()) -> ok | {error, Reason::term()}.
+switch_gpio(LedStrip, NewPin, InvertOutput) when is_pid(LedStrip), is_integer(NewPin), NewPin >= 0, is_boolean(InvertOutput) ->
+    gen_server:call(LedStrip, {switch_gpio, NewPin, InvertOutput});
+switch_gpio(_LedStrip, _NewPin, _InvertOutput) ->
+    throw(badarg).
 
 %%-----------------------------------------------------------------------------
 %% @param   LedStrip        LedStrip instance
@@ -450,7 +536,15 @@ render_rgbw(_LedStrip, _Offset, _Binary) ->
 
 %% @hidden
 init([Pin, NumPixels, Options]) ->
-    Handle = ?MODULE:nif_init(Pin, NumPixels, maps:get(channel, Options), maps:get(led_type, Options)),
+    Handle = ?MODULE:nif_init(
+        Pin,
+        NumPixels,
+        maps:get(channel, Options),
+        maps:get(led_type, Options),
+        maps:get(led_model, Options),
+        maps:get(color_order, Options),
+        maps:get(invert_out, Options)
+    ),
     {ok, #state{
         pin=Pin,
         num_pixels=NumPixels,
@@ -465,6 +559,17 @@ handle_call(clear, _From, State) ->
     {reply, ?MODULE:nif_clear(State#state.nif_handle, maps:get(timeout, State#state.options)), State};
 handle_call(refresh, _From, State) ->
     {reply, ?MODULE:nif_refresh(State#state.nif_handle, maps:get(timeout, State#state.options)), State};
+handle_call(refresh_async, _From, State) ->
+    {reply, ?MODULE:nif_refresh_async(State#state.nif_handle), State};
+handle_call(refresh_async_done, _From, State) ->
+    {reply, ?MODULE:nif_refresh_async_done(State#state.nif_handle), State};
+handle_call({switch_gpio, NewPin, InvertOutput}, _From, State) ->
+    case ?MODULE:nif_switch_gpio(State#state.nif_handle, NewPin, InvertOutput) of
+        ok ->
+            {reply, ok, State#state{pin = NewPin}};
+        Error ->
+            {reply, Error, State}
+    end;
 handle_call({set_pixel_rgb, I, R, G, B}, _From, State) ->
     {reply, ?MODULE:nif_set_pixel_rgb(State#state.nif_handle, I, R, G, B), State};
 handle_call({set_pixel_rgbw, I, R, G, B, W}, _From, State) ->
@@ -527,9 +632,14 @@ normalize_options(_) ->
 
 %% @private
 validate_options(Options) ->
+    LedType = maps:get(led_type, Options, undefined),
+    ColorOrder = maps:get(color_order, Options, undefined),
     validate_timeout_option(maps:get(timeout, Options, undefined)),
     validate_channel_option(maps:get(channel, Options, undefined)),
-    validate_led_type_option(maps:get(led_type, Options, undefined)),
+    validate_led_type_option(LedType),
+    validate_led_model_option(maps:get(led_model, Options, undefined)),
+    validate_color_order_option(ColorOrder, LedType),
+    validate_invert_out_option(maps:get(invert_out, Options, undefined)),
     Options.
 
 %% @private
@@ -558,13 +668,47 @@ validate_led_type_option(rgbw) ->
 validate_led_type_option(_LedType) ->
     throw(badarg).
 
+%% @private
+validate_led_model_option(ws2812) ->
+    ok;
+validate_led_model_option(sk6812) ->
+    ok;
+validate_led_model_option(ws2811) ->
+    ok;
+validate_led_model_option(ws2816) ->
+    ok;
+validate_led_model_option(_LedModel) ->
+    throw(badarg).
+
+%% @private
+%% @doc Color orders with three components require an RGB strip, orders with
+%% four components require an RGBW strip.
+validate_color_order_option(default, _LedType) ->
+    ok;
+validate_color_order_option(grb, rgb) ->
+    ok;
+validate_color_order_option(rgb, rgb) ->
+    ok;
+validate_color_order_option(grbw, rgbw) ->
+    ok;
+validate_color_order_option(rgbw, rgbw) ->
+    ok;
+validate_color_order_option(_ColorOrder, _LedType) ->
+    throw(badarg).
+
+%% @private
+validate_invert_out_option(InvertOut) when is_boolean(InvertOut) ->
+    ok;
+validate_invert_out_option(_InvertOut) ->
+    throw(badarg).
+
 
 %%
 %% Nifs
 %%
 
 %% @hidden
-nif_init(_Pin, _NumPixels, _Channel, _LedType) ->
+nif_init(_Pin, _NumPixels, _Channel, _LedType, _LedModel, _ColorOrder, _InvertOut) ->
     throw(nif_error).
 
 %% @hidden
@@ -573,6 +717,18 @@ nif_clear(_NifHandle, _Timeout) ->
 
 %% @hidden
 nif_refresh(_NifHandle, _Timeout) ->
+    throw(nif_error).
+
+%% @hidden
+nif_refresh_async(_NifHandle) ->
+    throw(nif_error).
+
+%% @hidden
+nif_refresh_async_done(_NifHandle) ->
+    throw(nif_error).
+
+%% @hidden
+nif_switch_gpio(_NifHandle, _NewPin, _InvertOutput) ->
     throw(nif_error).
 
 %% @hidden

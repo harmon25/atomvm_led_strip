@@ -24,6 +24,7 @@
 #include "esp_log.h"
 
 // ESP-IDF led_strip component
+#include "driver/gpio.h"
 #include "led_strip.h"
 
 // Our internal interface
@@ -46,6 +47,8 @@ typedef struct {
 static esp_err_t wrapper_set_pixel(avm_led_strip_t *strip, uint32_t index, uint32_t red, uint32_t green, uint32_t blue);
 static esp_err_t wrapper_set_pixel_rgbw(avm_led_strip_t *strip, uint32_t index, uint32_t red, uint32_t green, uint32_t blue, uint32_t white);
 static esp_err_t wrapper_refresh(avm_led_strip_t *strip, uint32_t timeout_ms);
+static esp_err_t wrapper_refresh_async(avm_led_strip_t *strip);
+static esp_err_t wrapper_refresh_async_done(avm_led_strip_t *strip);
 static esp_err_t wrapper_clear(avm_led_strip_t *strip, uint32_t timeout_ms);
 static esp_err_t wrapper_del(avm_led_strip_t *strip);
 static esp_err_t wrapper_set_brightness(avm_led_strip_t *strip, uint8_t brightness);
@@ -54,6 +57,7 @@ static esp_err_t wrapper_fill(avm_led_strip_t *strip, uint32_t red, uint32_t gre
 static esp_err_t wrapper_fill_rgbw(avm_led_strip_t *strip, uint32_t red, uint32_t green, uint32_t blue, uint32_t white);
 static esp_err_t wrapper_render_rgb(avm_led_strip_t *strip, uint32_t offset, const uint8_t *data, uint32_t count);
 static esp_err_t wrapper_render_rgbw(avm_led_strip_t *strip, uint32_t offset, const uint8_t *data, uint32_t count);
+static esp_err_t wrapper_switch_gpio(avm_led_strip_t *strip, int new_gpio_num, bool invert_output);
 
 // Apply brightness to a color value
 static inline uint8_t apply_brightness(uint8_t value, uint8_t brightness)
@@ -121,6 +125,20 @@ static esp_err_t wrapper_refresh(avm_led_strip_t *strip, uint32_t timeout_ms)
     (void)timeout_ms;  // ESP-IDF driver doesn't use timeout
     
     return led_strip_refresh(wrapper->idf_strip);
+}
+
+static esp_err_t wrapper_refresh_async(avm_led_strip_t *strip)
+{
+    strip_wrapper_t *wrapper = __containerof(strip, strip_wrapper_t, parent);
+
+    return led_strip_refresh_async(wrapper->idf_strip);
+}
+
+static esp_err_t wrapper_refresh_async_done(avm_led_strip_t *strip)
+{
+    strip_wrapper_t *wrapper = __containerof(strip, strip_wrapper_t, parent);
+
+    return led_strip_refresh_async_done(wrapper->idf_strip);
 }
 
 static esp_err_t wrapper_clear(avm_led_strip_t *strip, uint32_t timeout_ms)
@@ -319,6 +337,13 @@ static esp_err_t wrapper_render_rgbw(avm_led_strip_t *strip, uint32_t offset, co
     return led_strip_refresh(wrapper->idf_strip);
 }
 
+static esp_err_t wrapper_switch_gpio(avm_led_strip_t *strip, int new_gpio_num, bool invert_output)
+{
+    strip_wrapper_t *wrapper = __containerof(strip, strip_wrapper_t, parent);
+
+    return led_strip_switch_gpio(wrapper->idf_strip, (gpio_num_t)new_gpio_num, invert_output);
+}
+
 avm_led_strip_t *avm_led_strip_new(const avm_led_strip_config_t *config)
 {
     if (!config) {
@@ -344,12 +369,51 @@ avm_led_strip_t *avm_led_strip_new(const avm_led_strip_config_t *config)
     }
     
     // Configure ESP-IDF led_strip
+    led_model_t led_model;
+    switch (config->led_model) {
+    case AVM_LED_MODEL_SK6812:
+        led_model = LED_MODEL_SK6812;
+        break;
+    case AVM_LED_MODEL_WS2811:
+        led_model = LED_MODEL_WS2811;
+        break;
+    case AVM_LED_MODEL_WS2816:
+        led_model = LED_MODEL_WS2816;
+        break;
+    case AVM_LED_MODEL_WS2812:
+    default:
+        led_model = LED_MODEL_WS2812;
+        break;
+    }
+
+    led_color_component_format_t color_format;
+    switch (config->color_order) {
+    case AVM_COLOR_ORDER_GRB:
+        color_format = LED_STRIP_COLOR_COMPONENT_FMT_GRB;
+        break;
+    case AVM_COLOR_ORDER_RGB:
+        color_format = LED_STRIP_COLOR_COMPONENT_FMT_RGB;
+        break;
+    case AVM_COLOR_ORDER_GRBW:
+        color_format = LED_STRIP_COLOR_COMPONENT_FMT_GRBW;
+        break;
+    case AVM_COLOR_ORDER_RGBW:
+        color_format = LED_STRIP_COLOR_COMPONENT_FMT_RGBW;
+        break;
+    case AVM_COLOR_ORDER_DEFAULT:
+    default:
+        color_format = (config->led_type == AVM_LED_STRIP_RGBW)
+            ? LED_STRIP_COLOR_COMPONENT_FMT_GRBW
+            : LED_STRIP_COLOR_COMPONENT_FMT_GRB;
+        break;
+    }
+
     led_strip_config_t strip_config = {
         .strip_gpio_num = config->gpio_num,
         .max_leds = config->max_leds,
-        .led_model = LED_MODEL_WS2812,
-        .color_component_format = (config->led_type == AVM_LED_STRIP_RGBW) ? LED_STRIP_COLOR_COMPONENT_FMT_GRBW : LED_STRIP_COLOR_COMPONENT_FMT_GRB,
-        .flags.invert_out = false,
+        .led_model = led_model,
+        .color_component_format = color_format,
+        .flags.invert_out = config->invert_out,
     };
     
     esp_err_t ret = ESP_FAIL;
@@ -476,6 +540,8 @@ avm_led_strip_t *avm_led_strip_new(const avm_led_strip_config_t *config)
     wrapper->parent.set_pixel = wrapper_set_pixel;
     wrapper->parent.set_pixel_rgbw = wrapper_set_pixel_rgbw;
     wrapper->parent.refresh = wrapper_refresh;
+    wrapper->parent.refresh_async = wrapper_refresh_async;
+    wrapper->parent.refresh_async_done = wrapper_refresh_async_done;
     wrapper->parent.clear = wrapper_clear;
     wrapper->parent.del = wrapper_del;
     wrapper->parent.set_brightness = wrapper_set_brightness;
@@ -484,6 +550,7 @@ avm_led_strip_t *avm_led_strip_new(const avm_led_strip_config_t *config)
     wrapper->parent.fill_rgbw = wrapper_fill_rgbw;
     wrapper->parent.render_rgb = wrapper_render_rgb;
     wrapper->parent.render_rgbw = wrapper_render_rgbw;
+    wrapper->parent.switch_gpio = wrapper_switch_gpio;
     
     ESP_LOGI(TAG, "LED strip initialized: %lu LEDs, %s", 
              (unsigned long)config->max_leds,

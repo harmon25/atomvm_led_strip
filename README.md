@@ -11,7 +11,10 @@ This AtomVM Erlang library and Nif can be used to control WS2812 and SK6812 LED 
 - **Batch operations** - Fill entire strip or set multiple pixels in a single call
 - **Binary rendering** - `render_rgb`/`render_rgbw` combine set + refresh in one call with packed binary input (fastest path for per-frame animation)
 - **Multiple strips** - Drive multiple LED strips simultaneously on different GPIO pins
-- **ESP-IDF 5.x compatible** - Uses the new RMT driver API
+- **Asynchronous refresh** - `refresh_async`/`refresh_async_done` overlap transmission with CPU work
+- **Runtime GPIO switching** - `switch_gpio` moves a strip to another pin without restarting
+- **LED models** - WS2812, SK6812, WS2811, and WS2816 timings, selectable at `start/3`
+- **ESP-IDF >= 5.2 compatible** - Requires `espressif/led_strip` `^3.1.1`
 
 This Nif is included as an add-on to the AtomVM base image.  In order to use this Nif in your AtomVM program, you must be able to build the AtomVM virtual machine, which in turn requires installation of the Espressif IDF SDK and tool chain.
 
@@ -92,7 +95,7 @@ ok = led_strip:set_pixels_rgb(LedStrip, Colors),
 ok = led_strip:refresh(LedStrip).
 
 %% With explicit starting index
-ok = led_strip:set_pixels_rgb(LedStrip, Colors, 0),
+ok = led_strip:set_pixels_rgb(LedStrip, 0, Colors),
 ok = led_strip:refresh(LedStrip).
 ```
 
@@ -132,6 +135,34 @@ ok = led_strip:set_brightness(LedStrip, 128),  %% 50% brightness
 Brightness = led_strip:get_brightness(LedStrip).
 ```
 
+### Asynchronous Refresh
+
+`refresh/1` blocks until the frame has been transmitted. Use
+`refresh_async/1` to start the transmission and `refresh_async_done/1` to
+wait for it, so CPU work that does not touch the strip can overlap with it.
+
+```erlang
+ok = led_strip:set_pixels_rgb(LedStrip, Colors),
+ok = led_strip:refresh_async(LedStrip),
+%% ... do CPU work that does not modify the strip ...
+ok = led_strip:refresh_async_done(LedStrip).
+```
+
+> **Note:** the driver has no double buffer yet, so the pixel buffer must not
+> be modified before `refresh_async_done/1` returns. Returns
+> `{error, not_supported}` if the backend does not support async refresh and
+> `{error, invalid_state}` if a transaction is already in flight.
+
+### Switching GPIO
+
+`switch_gpio/2,3` moves an existing strip to another GPIO pin at runtime
+(RMT backend only; requires ESP-IDF >= 5.4.2, otherwise `{error, not_supported}`):
+
+```erlang
+ok = led_strip:switch_gpio(LedStrip, 19),          %% move to pin 19
+ok = led_strip:switch_gpio(LedStrip, 19, true).    %% move and invert output
+```
+
 ### Rainbow Animation Example
 
 ```erlang
@@ -167,10 +198,14 @@ loop(LedStrip, Index, Hue, DelayMs) ->
 | Function | Description |
 |----------|-------------|
 | `start(Pin, NumPixels)` | Start an RGB LED strip driver |
-| `start(Pin, NumPixels, Options)` | Start with options (led_type, timeout) |
+| `start(Pin, NumPixels, Options)` | Start with options (led_type, led_model, color_order, invert_out, timeout) |
 | `stop(LedStrip)` | Stop the LED strip driver |
 | `clear(LedStrip)` | Turn off all pixels |
 | `refresh(LedStrip)` | Push pixel buffer to the strip |
+| `refresh_async(LedStrip)` | Start pushing the pixel buffer, returning immediately |
+| `refresh_async_done(LedStrip)` | Wait for a `refresh_async` to complete |
+| `switch_gpio(LedStrip, NewPin)` | Move the strip to another GPIO pin (RMT backend) |
+| `switch_gpio(LedStrip, NewPin, InvertOutput)` | Move the strip and optionally invert the output |
 
 ### Pixel Functions
 
@@ -208,8 +243,10 @@ loop(LedStrip, Index, Hue, DelayMs) ->
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `led_type` | `rgb \| rgbw` | `rgb` | LED strip type |
+| `led_model` | `ws2812 \| sk6812 \| ws2811 \| ws2816` | `ws2812` | LED chip timing model |
+| `color_order` | `default \| grb \| rgb \| grbw \| rgbw` | `default` | Color component order. `default` is GRB, or GRBW for RGBW strips. `grb`/`rgb` require `led_type => rgb`; `grbw`/`rgbw` require `led_type => rgbw`. |
+| `invert_out` | `boolean()` | `false` | Invert the output signal |
 | `timeout` | `non_neg_integer()` | `100` | Internal communication timeout (ms) |
-| `brightness` | `0..255` | `255` | Initial brightness level |
 
 ## Documentation
 
