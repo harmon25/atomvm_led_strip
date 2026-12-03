@@ -45,11 +45,16 @@ the [AtomVM Build Instructions](https://doc.atomvm.net/build-instructions.html).
 ## Conventions
 
 - Erlang module is `led_strip`; Elixir callers use `:led_strip`.
-- `render_rgb/2,3` and `render_rgbw/2,3` are the fastest path for per-frame
-  animation: they accept a packed binary (`<<R,G,B,...>>` / `<<R,G,B,W,...>>`),
-  bulk-set pixels, and refresh in one gen_server call + one NIF. Use these for
-  animation loops that update the whole strip each frame. The list-based
-  `set_pixels_*/2,3` + `refresh/1` APIs remain for staged updates.
+- `led_strip:start/2,3` returns `{ok, Handle}` where `Handle` is an opaque NIF
+  resource reference (there is no `gen_server` wrapper process). A C-level
+  FreeRTOS mutex serializes concurrent callers safely, and a resource destructor
+  cleans up hardware resources if a handle is garbage-collected.
+- `render_rgb_async/2,3`, `render_rgbw_async/2,3`, `render_indexed_async/3,4`,
+  `render_lerp_indexed_async/5,6`, and `fill_*_async` are the fastest paths for
+  per-frame animation: they automatically await any previous in-flight DMA
+  transfer, update the buffer, and start the next async transfer in a single
+  NIF call. The list-based `set_pixels_*/2,3` + `refresh/1` APIs remain for
+  staged updates.
 - License headers: Apache-2.0 (some files also LGPL-2.1-or-later, per SPDX
   in `CMakeLists.txt`). Preserve SPDX lines when editing C files.
 - `examples/led_strip_example` pins this repo via git main branch; keep the

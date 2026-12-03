@@ -47,10 +47,16 @@ struct avm_led_strip_s {
     uint8_t (*get_brightness)(avm_led_strip_t *strip);
     esp_err_t (*fill)(avm_led_strip_t *strip, uint32_t red, uint32_t green, uint32_t blue);
     esp_err_t (*fill_rgbw)(avm_led_strip_t *strip, uint32_t red, uint32_t green, uint32_t blue, uint32_t white);
+    esp_err_t (*fill_async)(avm_led_strip_t *strip, uint32_t red, uint32_t green, uint32_t blue);
+    esp_err_t (*fill_rgbw_async)(avm_led_strip_t *strip, uint32_t red, uint32_t green, uint32_t blue, uint32_t white);
     esp_err_t (*render_rgb)(avm_led_strip_t *strip, uint32_t offset, const uint8_t *data, uint32_t count);
     esp_err_t (*render_rgbw)(avm_led_strip_t *strip, uint32_t offset, const uint8_t *data, uint32_t count);
     esp_err_t (*render_rgb_async)(avm_led_strip_t *strip, uint32_t offset, const uint8_t *data, uint32_t count);
     esp_err_t (*render_rgbw_async)(avm_led_strip_t *strip, uint32_t offset, const uint8_t *data, uint32_t count);
+    esp_err_t (*render_indexed)(avm_led_strip_t *strip, uint32_t offset, const uint8_t *indices, uint32_t count, const uint8_t *lut);
+    esp_err_t (*render_indexed_async)(avm_led_strip_t *strip, uint32_t offset, const uint8_t *indices, uint32_t count, const uint8_t *lut);
+    esp_err_t (*render_lerp_indexed)(avm_led_strip_t *strip, uint32_t offset, const uint8_t *prev, const uint8_t *curr, uint32_t count, uint32_t alpha, const uint8_t *lut);
+    esp_err_t (*render_lerp_indexed_async)(avm_led_strip_t *strip, uint32_t offset, const uint8_t *prev, const uint8_t *curr, uint32_t count, uint32_t alpha, const uint8_t *lut);
     esp_err_t (*switch_gpio)(avm_led_strip_t *strip, int new_gpio_num, bool invert_output);
 };
 
@@ -94,14 +100,16 @@ typedef struct {
     avm_led_model_t led_model;     /*!< LED model (timing), default WS2812 */
     avm_color_order_t color_order; /*!< Color component order, default GRB/GRBW */
     bool invert_out;               /*!< Invert the output signal, default false */
+    bool dither;                   /*!< Enable 4-frame temporal dithering on brightness scaling */
 } avm_led_strip_config_t;
 
 /**
  * @brief Create a new LED strip driver
  *
  * Uses ESP-IDF led_strip component internally with automatic backend selection:
- * - ESP32-S3/C6: RMT with DMA (best performance)
- * - ESP32/C3: RMT without DMA, falls back to SPI if needed
+ * - ESP32 (original): SPI with DMA (best WiFi coexistence), RMT fallback
+ * - ESP32-S3/C6/P4: RMT with DMA, SPI fallback
+ * - Other targets: RMT, SPI fallback
  *
  * @param config LED strip configuration
  * @return LED strip instance or NULL on failure
