@@ -4,14 +4,15 @@ This AtomVM Erlang library and Nif can be used to control WS2812 and SK6812 LED 
 
 ## Features
 
+- **Direct NIF resource handle** - Zero `gen_server` IPC overhead; C-side FreeRTOS mutex keeps multi-process access safe and automatic GC cleanup prevents handle leaks
 - **RGB LED support** (WS2812, WS2812B) - 24-bit color (3 bytes per pixel)
 - **RGBW LED support** (SK6812) - 32-bit color with dedicated white channel (4 bytes per pixel)
-- **Global brightness control** - Efficient brightness scaling (0-255) applied at refresh time
+- **Global brightness control** - Efficient brightness scaling (0-255) with optional 4-frame temporal dithering (`dither => true`) for smooth low-brightness gradients
 - **Multiple color spaces** - RGB, RGBW, HSV, and HSVW
-- **Batch operations** - Fill entire strip or set multiple pixels in a single call
-- **Binary rendering** - `render_rgb`/`render_rgbw` combine set + refresh in one call with packed binary input (fastest path for per-frame animation); `render_rgb_async`/`render_rgbw_async` combine them with async refresh
+- **Batch operations** - Fill entire strip (`fill_*` / `fill_*_async`) or set multiple pixels in a single call
+- **Binary & palette-indexed rendering** - `render_rgb`/`render_rgbw`, `render_indexed`, and `render_lerp_indexed` (plus `*_async` variants) combine pixel update + DMA refresh in one NIF call
 - **Multiple strips** - Drive multiple LED strips simultaneously on different GPIO pins
-- **Asynchronous refresh** - `refresh_async`/`refresh_async_done` overlap transmission with CPU work
+- **Pipelined asynchronous refresh** - `*_async` calls queue DMA and return immediately, automatically awaiting any previous in-flight transfer before touching the pixel buffer
 - **Runtime GPIO switching** - `switch_gpio` moves a strip to another pin without restarting
 - **LED models** - WS2812, SK6812, WS2811, and WS2816 timings, selectable at `start/3`
 - **ESP-IDF >= 5.2 compatible** - Requires `espressif/led_strip` `^3.1.1`
@@ -101,10 +102,9 @@ ok = led_strip:refresh(LedStrip).
 
 ### Render from a Binary (set + refresh in one call)
 
-For the fastest per-frame animation, pack pixel values into a binary and
-use `render_rgb`/`render_rgbw` — set and refresh happen in a single
-`gen_server` call, and the NIF processes a flat binary instead of walking
-Erlang tuples.
+For fast per-frame animation, pack pixel values into a binary and use
+`render_rgb`/`render_rgbw` — set and refresh happen in a single NIF call,
+and the NIF processes a flat binary instead of walking Erlang tuples.
 
 ```erlang
 %% Packed RGB binary: <<R,G,B, R,G,B, ...>>
@@ -135,52 +135,55 @@ ok = led_strip:set_brightness(LedStrip, 128),  %% 50% brightness
 Brightness = led_strip:get_brightness(LedStrip).
 ```
 
-### Asynchronous Refresh
+### Asynchronous Refresh & Pipelined Rendering
 
-`refresh/1` blocks until the frame has been transmitted. Use
-`refresh_async/1` to start the transmission and `refresh_async_done/1` to
-wait for it, so CPU work that does not touch the strip can overlap with it.
+`refresh/1` blocks until the frame has been transmitted. The `*_async`
+functions (`refresh_async/1`, `render_rgb_async/2,3`, `render_rgbw_async/2,3`,
+`render_indexed_async/3,4`, `render_lerp_indexed_async/5,6`, `fill_*_async`)
+queue the DMA transfer and return immediately so CPU work overlaps with
+transmission.
 
-```erlang
-ok = led_strip:set_pixels_rgb(LedStrip, Colors),
-ok = led_strip:refresh_async(LedStrip),
-%% ... do CPU work that does not modify the strip ...
-ok = led_strip:refresh_async_done(LedStrip).
-```
-
-> **Note:** the driver has no double buffer yet, so the pixel buffer must not
-> be modified before `refresh_async_done/1` returns. Returns
-> `{error, not_supported}` if the backend does not support async refresh and
-> `{error, invalid_state}` if a transaction is already in flight.
-
-### Asynchronous Render (fastest animation path)
-
-`render_rgb_async/2,3` and `render_rgbw_async/2,3` combine the packed-binary
-fast path with asynchronous refresh: they set the pixels from a binary and
-start the transmission in one `gen_server` call, without waiting for it to
-finish. Compute the next frame while the current one is being pushed, then
-wait with `refresh_async_done/1` before rendering again:
+Because the driver tracks in-flight async transfers internally, the next
+mutating or render call automatically waits for the previous DMA transfer to
+complete before updating the shared pixel buffer — animation loops only need
+**one call per frame**:
 
 ```erlang
 loop(LedStrip, Frame) ->
     Bin = next_frame(Frame),               %% <<R,G,B, R,G,B, ...>>
     ok = led_strip:render_rgb_async(LedStrip, Bin),
-    Next = compute_next_frame(Frame),      %% CPU work, don't touch the strip
-    ok = led_strip:refresh_async_done(LedStrip),
-    loop(LedStrip, Next).
+    loop(LedStrip, compute_next_state(Frame)).
 ```
 
 ```elixir
 # Elixir
 :ok = :led_strip.render_rgb_async(led_strip, bin)
-# ... compute the next frame ...
-:ok = :led_strip.refresh_async_done(led_strip)
 ```
 
-> **Note:** as with `refresh_async/1`, there is no double buffer yet, so you
-> must call `refresh_async_done/1` before the next `render_*` call or any
-> other pixel update. `render_rgbw_async/2,3` returns
-> `{error, not_supported}` on an RGB strip.
+You can still call `refresh_async_done/1` explicitly whenever you want to
+synchronize before doing non-strip work (returns `{error, invalid_state}` if
+no transfer is currently in flight).
+
+### Palette-Indexed & Interpolated Rendering (fastest animation path)
+
+For palette-driven effects (fire, plasma, heatmaps), pass an 8-bit index
+binary (`1 byte/pixel`) and a 768-byte (`256 x 3`) RGB LUT binary directly to
+C — avoiding per-pixel palette lookups and RGB binary construction in
+Erlang/Elixir:
+
+```erlang
+%% Map 8-bit indices through a 256-entry RGB LUT and start async DMA
+ok = led_strip:render_indexed_async(LedStrip, IndicesBin, Lut768).
+
+%% Interpolate two 8-bit buffers (Alpha in 0..256), map through LUT, and start async DMA
+%% Per pixel: idx = (prev * (256 - Alpha) + curr * Alpha) bsr 8
+ok = led_strip:render_lerp_indexed_async(LedStrip, PrevBin, CurrBin, Alpha, Lut768).
+```
+
+```elixir
+# Elixir
+:ok = :led_strip.render_lerp_indexed_async(led_strip, prev_heat, curr_heat, alpha, lut_768)
+```
 
 ### Switching GPIO
 
@@ -250,9 +253,13 @@ loop(LedStrip, Index, Hue, DelayMs) ->
 | Function | Description |
 |----------|-------------|
 | `fill_rgb(LedStrip, R, G, B)` | Fill all pixels with RGB color |
+| `fill_rgb_async(LedStrip, R, G, B)` | Fill all pixels with RGB color and start an async refresh |
 | `fill_rgbw(LedStrip, R, G, B, W)` | Fill all pixels with RGBW color |
+| `fill_rgbw_async(LedStrip, R, G, B, W)` | Fill all pixels with RGBW color and start an async refresh |
 | `fill_hsv(LedStrip, H, S, V)` | Fill all pixels with HSV color |
+| `fill_hsv_async(LedStrip, H, S, V)` | Fill all pixels with HSV color and start an async refresh |
 | `fill_hsvw(LedStrip, H, S, V, W)` | Fill all pixels with HSVW color |
+| `fill_hsvw_async(LedStrip, H, S, V, W)` | Fill all pixels with HSVW color and start an async refresh |
 | `set_pixels_rgb(LedStrip, ColorList)` | Set multiple pixels from list of {R,G,B} tuples |
 | `set_pixels_rgbw(LedStrip, ColorList)` | Set multiple pixels from list of {R,G,B,W} tuples |
 | `render_rgb(LedStrip, Binary)` | Set pixels from packed `<<R,G,B,...>>` binary and refresh in one call |
@@ -263,6 +270,14 @@ loop(LedStrip, Index, Hue, DelayMs) ->
 | `render_rgb_async(LedStrip, Offset, Binary)` | Like `render_rgb_async/2` starting at `Offset` |
 | `render_rgbw_async(LedStrip, Binary)` | Set pixels from packed `<<R,G,B,W,...>>` binary and start an async refresh (SK6812 only) |
 | `render_rgbw_async(LedStrip, Offset, Binary)` | Like `render_rgbw_async/2` starting at `Offset` |
+| `render_indexed(LedStrip, Indices, Lut)` | Map 8-bit palette indices through a 768-byte RGB LUT and refresh |
+| `render_indexed(LedStrip, Offset, Indices, Lut)` | Like `render_indexed/3` starting at `Offset` |
+| `render_indexed_async(LedStrip, Indices, Lut)` | Map 8-bit palette indices through a 768-byte RGB LUT and start an async refresh |
+| `render_indexed_async(LedStrip, Offset, Indices, Lut)` | Like `render_indexed_async/3` starting at `Offset` |
+| `render_lerp_indexed(LedStrip, Prev, Curr, Alpha, Lut)` | Interpolate two 8-bit index buffers (`Alpha` `0..256`), map through 768-byte LUT, and refresh |
+| `render_lerp_indexed(LedStrip, Offset, Prev, Curr, Alpha, Lut)` | Like `render_lerp_indexed/5` starting at `Offset` |
+| `render_lerp_indexed_async(LedStrip, Prev, Curr, Alpha, Lut)` | Interpolate two 8-bit index buffers (`Alpha` `0..256`), map through 768-byte LUT, and start async refresh |
+| `render_lerp_indexed_async(LedStrip, Offset, Prev, Curr, Alpha, Lut)` | Like `render_lerp_indexed_async/5` starting at `Offset` |
 
 ### Brightness Functions
 
@@ -279,7 +294,8 @@ loop(LedStrip, Index, Hue, DelayMs) ->
 | `led_model` | `ws2812 \| sk6812 \| ws2811 \| ws2816` | `ws2812` | LED chip timing model |
 | `color_order` | `default \| grb \| rgb \| grbw \| rgbw` | `default` | Color component order. `default` is GRB, or GRBW for RGBW strips. `grb`/`rgb` require `led_type => rgb`; `grbw`/`rgbw` require `led_type => rgbw`. |
 | `invert_out` | `boolean()` | `false` | Invert the output signal |
-| `timeout` | `non_neg_integer()` | `100` | Internal communication timeout (ms) |
+| `dither` | `boolean()` | `false` | Enable 4-frame ordered temporal dithering when scaling global brightness |
+| `timeout` | `non_neg_integer()` | `100` | Legacy timeout option (ignored by ESP-IDF 5.x) |
 
 ## Documentation
 

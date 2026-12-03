@@ -6,11 +6,12 @@ The AtomVM LedStrip library is only supported on the ESP32 platform.
 
 ## Features
 
+- **Direct NIF resource handle** - Zero `gen_server` process overhead; C-level FreeRTOS mutex for safe concurrent access and automatic GC cleanup
 - **RGB LED support** (WS2812, WS2812B) - 24-bit color (3 bytes per pixel)
 - **RGBW LED support** (SK6812) - 32-bit color with dedicated white channel (4 bytes per pixel)
-- **Global brightness control** - Efficient brightness scaling applied at refresh time
+- **Global brightness control** - Efficient brightness scaling with optional 4-frame temporal dithering (`dither => true`)
 - **Multiple color spaces** - RGB, RGBW, and HSV
-- **Asynchronous refresh** - `refresh_async/1` + `refresh_async_done/1` overlap transmission with CPU work; `render_rgb_async/2,3` / `render_rgbw_async/2,3` combine this with packed-binary rendering
+- **Pipelined asynchronous & palette-indexed refresh** - `render_rgb_async`, `render_indexed_async`, `render_lerp_indexed_async`, and `fill_*_async` auto-await any previous DMA transfer and start the next in a single NIF call
 - **Runtime GPIO switching** - `switch_gpio/2,3` (RMT backend, ESP-IDF >= 5.4.2)
 - **LED models** - WS2812, SK6812, WS2811 and WS2816 timings
 
@@ -38,21 +39,21 @@ Colors can be specified using:
 - **RGBW** - Red, Green, Blue, White values (`0..255` each) - for SK6812 strips only
 - **HSV** - Hue (`0..359`), Saturation (`0..100`), Value (`0..100`)
 
-AtomVM programmers interface with the `atomvm_led_strip` API via the `led_strip` module, which provides operations for starting and stopping an Erlang process associated with a specified LED strip, and for setting values on each pixel in the strip.
+AtomVM programmers interface with the `atomvm_led_strip` API via the `led_strip` module, which returns an opaque NIF resource handle associated with a specified LED strip and invokes the C driver directly with zero `gen_server` IPC overhead.
 
 This guide provides an overview of the interfaces provided by this module.
 
-### Lifecyle
+### Lifecycle
 
-Use the `led_strip:start/2` function to initialize a LED strip instance.  Specify the ESP32 pin to which the LED strip is connected, as well as the number of LEDs in the strip.  This function will return a reference to a LED strip process, which is used in subsequent operations.
+Use the `led_strip:start/2` function to initialize an LED strip instance. Specify the ESP32 pin to which the LED strip is connected, as well as the number of LEDs in the strip. This function returns `{ok, LedStrip}` where `LedStrip` is an opaque NIF resource reference used in subsequent operations.
 
     %% erlang
     Pin = 18,
     NumPixels = 4,
-    {ok LedStrip} = led_strip:start(Pin, NumPixels),
+    {ok, LedStrip} = led_strip:start(Pin, NumPixels),
     ...
 
-Use the `led_strip:start/3` function to initialize a LED strip instance with non-default options.  Options can be specified as an Erlang map or a proplist (keyword list in Elixir).  The permissible entries are encapsulated in the following table:
+Use the `led_strip:start/3` function to initialize an LED strip instance with non-default options. Options can be specified as an Erlang map or a proplist (keyword list in Elixir). The permissible entries are encapsulated in the following table:
 
 | Key | Type | Default | Description |
 | ----- | ----- | ------| ----|
@@ -60,7 +61,8 @@ Use the `led_strip:start/3` function to initialize a LED strip instance with non
 | `led_model` | `ws2812 \| sk6812 \| ws2811 \| ws2816` | `ws2812` | LED chip timing model. Choose the chip your strip uses so the driver emits the right bit timings. |
 | `color_order` | `default \| grb \| rgb \| grbw \| rgbw` | `default` | Order of the color components in each pixel. `default` selects GRB for RGB strips and GRBW for RGBW strips. `grb`/`rgb` are only valid with `led_type => rgb`; `grbw`/`rgbw` are only valid with `led_type => rgbw`. |
 | `invert_out` | `boolean()` | `false` | Invert the output signal (useful with inverting level shifters). |
-| `timeout`   | `non_neg_integer()` | 100 | Timeout (in milliseconds) used internally when communicating with the LED strip |
+| `dither` | `boolean()` | `false` | Enable 4-frame ordered temporal dithering when scaling global brightness (`0 < brightness < 255`), smoothing dim gradients at high frame rates. |
+| `timeout`   | `non_neg_integer()` | 100 | Legacy timeout option (ignored with ESP-IDF >= 5.2) |
 | `channel`   | `channel_0 \| channel_1 \| channel_2 \| channel_3` | `channel_0` | Legacy option, ignored with ESP-IDF >= 5.2 |
 
 For example, to use an RGBW strip:
@@ -89,10 +91,10 @@ Or in Elixir with a keyword list:
 
 The returned `LedStrip` instance should be used for subsequent operations.
 
-Use the `led_strip:stop/1` function to stop a LED strip instance and free any resources in use by it.
+Use the `led_strip:stop/1` function to stop an LED strip instance and immediately free any hardware resources in use by it. Unreferenced handles are also cleaned up automatically when garbage-collected, and calling operations on a stopped handle returns `{error, invalid_state}`.
 
     %% erlang
-    led_strip:stop(LedStrip).
+    ok = led_strip:stop(LedStrip).
 
 ### Multiple Strips
 
@@ -112,9 +114,9 @@ Or in Elixir:
     {:ok, strip3} = :led_strip.start(21, 16, led_type: :rgbw)
 
 Each strip is completely independent:
-- Separate gen_server process
+- Separate NIF resource handle & mutex
 - Separate pixel buffer
-- Separate RMT hardware channel
+- Separate hardware peripheral / channel
 - Can be controlled from different processes concurrently
 
 **Hardware Limits:** The number of simultaneous strips is limited by available RMT TX channels:
@@ -319,7 +321,7 @@ The list can be shorter than the strip length - only the specified pixels will b
 
 ### Rendering from a Binary (set + refresh in one call)
 
-For the fastest per-frame animation, use `led_strip:render_rgb/2,3` (or `render_rgbw/2,3` for SK6812 RGBW strips). These functions accept a packed binary of pixel values, set all pixels in one bulk operation, and refresh the strip in a single gen_server call — eliminating one round-trip and avoiding the overhead of unpacking Erlang tuples in the NIF.
+For fast per-frame animation, use `led_strip:render_rgb/2,3` (or `render_rgbw/2,3` for SK6812 RGBW strips). These functions accept a packed binary of pixel values, set all pixels in one bulk operation, and refresh the strip in a single NIF call — avoiding the overhead of unpacking Erlang tuples in the NIF.
 
 The binary is a flat sequence of bytes: 3 bytes per pixel for RGB (`<<R,G,B, R,G,B, ...>>`) or 4 bytes per pixel for RGBW (`<<R,G,B,W, R,G,B,W, ...>>`). The length must be a multiple of 3 (or 4) and may be shorter than the strip length.
 
@@ -347,67 +349,54 @@ For RGBW strips:
 
 This is the recommended path for animation loops that update the entire strip every frame. The existing `set_pixels_*/2,3` + `refresh/1` APIs remain available for callers that stage multiple updates before a single refresh.
 
+### Palette-Indexed & Temporally-Interpolated Rendering
+
+For palette-driven animations (such as fire, plasma, or heatmaps), `render_indexed/3,4` and `render_lerp_indexed/5,6` (plus their `*_async` variants) move the per-pixel LUT lookup and temporal interpolation into C:
+
+    %% erlang
+    %% Map 1-byte-per-pixel indices through a 768-byte (256 x RGB) LUT
+    ok = led_strip:render_indexed_async(LedStrip, IndicesBin, Lut768).
+
+    %% Interpolate PrevBin and CurrBin with Alpha in 0..256, then map through Lut768
+    %% Each pixel index is (prev * (256 - Alpha) + curr * Alpha) bsr 8
+    ok = led_strip:render_lerp_indexed_async(LedStrip, PrevBin, CurrBin, Alpha, Lut768).
+
+Or in Elixir:
+
+    # elixir
+    :ok = :led_strip.render_lerp_indexed_async(led_strip, prev_heat, curr_heat, alpha, lut_768)
+
 ### Refreshing pixels
 
-Use the `led_strip:refresh/1` function to ref refresh all the pixels in the LED strip.
+Use the `led_strip:refresh/1` function to refresh all the pixels in the LED strip.
 
     %% erlang
     ok = led_strip:refresh(LedStrip).
 
 Refreshing the LED strip will manifest any changes made via any previous `set_pixel_*` operations (see above).
 
-### Asynchronous Refresh
+### Asynchronous Refresh & Pipelined Rendering
 
-`led_strip:refresh/1` blocks the calling gen_server until the whole frame has been transmitted. For frames that take a while (long strips, slow clock rates), you can start the transmission with `led_strip:refresh_async/1` and defer the wait to `led_strip:refresh_async_done/1`, overlapping the transmission with CPU work that does not touch the strip:
+`led_strip:refresh/1` blocks until the whole frame has been transmitted. The `*_async` functions (`refresh_async/1`, `render_rgb_async/2,3`, `render_rgbw_async/2,3`, `render_indexed_async/3,4`, `render_lerp_indexed_async/5,6`, `fill_rgb_async/4`, `fill_rgbw_async/5`, `fill_hsv_async/4`, `fill_hsvw_async/5`) queue the DMA transmission and return immediately so CPU work overlaps with hardware transmission.
 
-    %% erlang
-    ok = led_strip:set_pixels_rgb(LedStrip, Colors),
-    ok = led_strip:refresh_async(LedStrip),
-    %% ... do CPU work here (do NOT modify the strip) ...
-    ok = led_strip:refresh_async_done(LedStrip).
-
-Or in Elixir:
-
-    # elixir
-    :ok = :led_strip.refresh_async(led_strip)
-    # ... work ...
-    :ok = :led_strip.refresh_async_done(led_strip)
-
-> **Important:** the ESP-IDF driver does not have a double buffer yet. The pixel buffer is shared with the in-flight transmission, so you must **not** modify any pixel values (or set brightness) until `refresh_async_done/1` returns. The only gain for now is that the waiting can be deferred and overlapped with unrelated work.
-
-`refresh_async/1` returns `{error, not_supported}` if the selected backend does not support asynchronous refresh, and `{error, invalid_state}` if another transaction is already in progress. `refresh_async_done/1` returns `{error, invalid_state}` if there is no refresh in flight.
-
-### Asynchronous Rendering
-
-`led_strip:render_rgb_async/2,3` and `led_strip:render_rgbw_async/2,3` combine the packed-binary fast path (see [Rendering from a Binary](#rendering-from-a-binary-set--refresh-in-one-call)) with asynchronous refresh: the pixels are set from the binary and the transmission is started in a single gen_server call, without waiting for it to complete.
-
-This is the recommended pattern for animation loops that update the whole strip every frame — render the current frame, compute the next one while it is being transmitted, then wait before rendering again:
+The driver tracks in-flight async transfers internally and automatically waits for any active transfer to finish before mutating the pixel buffer on the next call. Animation loops therefore only need **one call per frame**:
 
     %% erlang
-    loop(LedStrip, Frame) ->
-        Bin = next_frame(Frame),               %% <<R,G,B, R,G,B, ...>>
+    loop(LedStrip, State) ->
+        {NextState, Bin} = next_frame(State),
         ok = led_strip:render_rgb_async(LedStrip, Bin),
-        Next = compute_next_frame(Frame),      %% CPU work; do NOT touch the strip
-        ok = led_strip:refresh_async_done(LedStrip),
-        loop(LedStrip, Next).
-
-For RGBW strips use `render_rgbw_async/2` (or `/3` with an offset), which accepts `<<R,G,B,W, ...>>` binaries:
-
-    %% erlang
-    ok = led_strip:render_rgbw_async(LedStrip, BinW).
+        loop(LedStrip, NextState).
 
 Or in Elixir:
 
     # elixir
     :ok = :led_strip.render_rgb_async(led_strip, bin)
-    # ... compute the next frame ...
-    :ok = :led_strip.refresh_async_done(led_strip)
 
-> **Important:** because the driver has no double buffer yet, you must call `refresh_async_done/1` before the next `render_*` call or any other pixel update. `render_rgbw_async/2,3` returns `{error, not_supported}` on an RGB strip; both functions return `{error, not_supported}` if the backend does not support asynchronous refresh and `{error, invalid_state}` if another transaction is already in flight.
+Call `refresh_async_done/1` explicitly if you need to synchronize before non-strip work (returns `{error, invalid_state}` if no async transfer is in flight).
 
 ### Switching GPIO
 
-`led_strip:switch_gpio/2,3` moves an already-initialized strip to a different GPIO pin, without stopping and restarting the gen_server:
+`led_strip:switch_gpio/2,3` moves an already-initialized strip to a different GPIO pin without tearing down the handle:
 
     %% erlang
     ok = led_strip:switch_gpio(LedStrip, 19).          %% move to GPIO 19
@@ -418,7 +407,7 @@ Or in Elixir:
     # elixir
     :ok = :led_strip.switch_gpio(led_strip, 19, true)
 
-> **Note:** this is only supported by the RMT backend and requires ESP-IDF **>= 5.4.2**; otherwise `{error, not_supported}` is returned. `{error, invalid_state}` is returned if a transmission is in progress. On success the strip's stored pin is updated, so subsequent operations (including `switch_gpio/2,3`) refer to the new pin.
+> **Note:** this is only supported by the RMT backend and requires ESP-IDF **>= 5.4.2**; otherwise `{error, not_supported}` is returned.
 
 ### Brightness Control
 
@@ -436,6 +425,7 @@ Brightness scaling is applied efficiently at refresh time, so:
 - Original color values are preserved in memory
 - Changing brightness and calling `refresh/1` immediately shows the effect
 - No precision loss from repeated brightness changes
+- Pass `dither => true` in `start/3` to enable 4-frame ordered temporal dithering on brightness scaling (smooths dim gradients at high frame rates)
 
 Use the `led_strip:get_brightness/1` function to get the current brightness:
 
@@ -444,83 +434,17 @@ Use the `led_strip:get_brightness/1` function to get the current brightness:
 
 ### Concurrency
 
-The LED strip driver is implemented as a `gen_server` process, which has important implications for concurrent access.
+Each LED strip handle is an opaque NIF resource protected by a C-level FreeRTOS mutex (`SemaphoreHandle_t`), eliminating the overhead of an intermediate `gen_server` process while remaining safe for concurrent access:
 
-#### Safety
-
-**Yes, you can safely call led_strip functions from multiple processes.** All API functions (`set_pixel_*`, `fill_*`, `set_pixels_*`, `refresh`, etc.) use synchronous `gen_server:call/2`, which means:
-
-- Requests are serialized through the gen_server's mailbox
-- Only one operation executes at a time
-- Each call blocks until the operation completes
-- No race conditions on the underlying hardware
-
-Example with multiple processes:
-
-    %% erlang
-    {ok, LedStrip} = led_strip:start(18, 30),
-    
-    %% Process 1: animate first half of strip
-    spawn(fun() -> animate_section(LedStrip, 0, 14) end),
-    
-    %% Process 2: animate second half of strip
-    spawn(fun() -> animate_section(LedStrip, 15, 29) end),
-    
-    %% Process 3: periodically refresh
-    spawn(fun() -> refresh_loop(LedStrip, 16) end).  %% 60 FPS
-
-#### Mailbox Considerations
-
-Since the gen_server processes requests sequentially, a few things to keep in mind:
-
-1. **Backpressure is automatic**: Because `gen_server:call` is synchronous, a calling process blocks until its request is handled. This naturally prevents any single process from flooding the mailbox.
-
-2. **Many concurrent callers**: If many processes call simultaneously, requests queue in the mailbox. Each caller blocks until their specific request completes. This is generally fine for typical LED animation patterns.
-
-3. **Blocking NIFs**: The NIF operations (especially `refresh`) block the gen_server while communicating with hardware. For a 30-LED strip, `refresh` typically takes ~1ms. During this time, other requests wait in the mailbox.
-
-4. **No mailbox overflow risk**: Under normal usage, the mailbox won't overflow because:
-   - Synchronous calls provide natural backpressure
-   - NIF operations are fast (microseconds to low milliseconds)
-   - Callers block while waiting, limiting request rate
+- **Direct NIF dispatch**: calls invoke the C driver directly with zero message-passing or process-switching overhead.
+- **Thread-safe**: concurrent calls from multiple Erlang processes (even across both cores on dual-core ESP32 SMP) serialize cleanly on the per-strip mutex.
+- **Automatic cleanup**: if all references to a handle are dropped and garbage-collected without calling `stop/1`, the resource destructor awaits any in-flight DMA and frees the driver automatically. Calling `stop/1` releases hardware immediately and marks the handle closed (later calls return `{error, invalid_state}`).
 
 #### Performance Tips
 
-For best performance with multiple processes:
-
-1. **Render from a binary**: For per-frame animation that updates the whole strip, use `render_rgb/2,3` (or `render_rgbw/2,3`) with a packed binary. This is the fastest path — one `gen_server` call, one NIF invocation, and the NIF scans a flat binary instead of unpacking N Erlang tuples:
-
-        %% Fastest: 1 gen_server call, binary input, set + refresh combined
-        Bin = <<255,0,0, 0,255,0, 0,0,255>>,
-        led_strip:render_rgb(NP, Bin).
-
-        %% Build the binary from a list of {R,G,B} tuples if needed:
-        Bin = << <<R,G,B>> || {R,G,B} <- Colors >>.
-
-2. **Batch updates**: Use `set_pixels_rgb/2,3` instead of multiple `set_pixel_rgb/5` calls - one NIF call vs N calls:
-
-        %% Slow: 30 gen_server calls
-        [led_strip:set_pixel_rgb(NP, I, R, G, B) || I <- lists:seq(0, 29)].
-        
-        %% Fast: 1 gen_server call  
-        led_strip:set_pixels_rgb(NP, Colors).
-
-3. **Coordinate refresh**: If multiple processes set pixels, consider having a single process handle `refresh` at a fixed rate rather than each process refreshing after every update.
-
-4. **Partition the strip**: Assign different pixel ranges to different processes to avoid visual conflicts, then have a coordinator refresh.
-
-#### Timeout Handling
-
-All gen_server calls use the default 5-second timeout. If a call times out (extremely unlikely under normal conditions), the calling process crashes with a timeout error. The gen_server continues running.
-
-For custom timeout handling:
-
-    %% erlang
-    try
-        led_strip:set_pixel_rgb(LedStrip, 0, 255, 0, 0)
-    catch
-        exit:{timeout, _} -> handle_timeout()
-    end.
+1. **Use palette-indexed or binary async rendering**: `render_lerp_indexed_async/5,6`, `render_indexed_async/3,4`, and `render_rgb_async/2,3` perform the entire per-pixel work and queue DMA in a single NIF call while auto-awaiting any previous transfer.
+2. **Use `fill_*_async` for solid-color animations**: `fill_rgb_async/4` and `fill_hsv_async/4` fill and refresh in one call.
+3. **Enable temporal dithering for dim animations**: start with `#{dither => true}` when running animations at low global brightness.
 
 ### API Reference
 
@@ -528,35 +452,11 @@ To generate Reference API documentation in HTML, issue the rebar3 target
 
     shell$ rebar3 edoc
 
-from the top level of the `atomvm_led_strip` source tree.  Output is written to the `doc` directory.
+from the top level of the `atomvm_led_strip` source tree. Output is written to the `doc` directory.
 
 ### Future Optimizations
 
-The following optimizations have been identified but not yet implemented. They could further improve performance on resource-constrained hardware:
-
-#### Fire-and-Forget Operations
-
-Add `gen_server:cast` versions of operations for scenarios where the caller doesn't need to wait for completion:
-
-```erlang
-%% Current (blocking)
-ok = led_strip:refresh(Strip).
-
-%% Deferred wait (implemented): start transmission, wait later
-ok = led_strip:refresh_async(Strip),
-%% ... unrelated CPU work ...
-ok = led_strip:refresh_async_done(Strip).
-```
-
-The non-blocking `refresh_async/1` + `refresh_async_done/1` pair is now implemented (see [Asynchronous Refresh](#asynchronous-refresh)). The remaining gap is a true fire-and-forget mode that does not require a completion call; that needs a double buffer in the driver (see below).
-
-#### Dirty NIF for Refresh
-
-Mark the `refresh` NIF as a dirty NIF so it runs on a separate scheduler and doesn't block the main BEAM scheduler during RMT transmission. Most beneficial for very long strips (100+ LEDs).
-
-#### DMA Double-Buffering
-
-Prepare the next frame in a second buffer while the RMT peripheral transmits the current frame. This would allow true zero-copy animation at high frame rates, but adds memory overhead and complexity.
+- **DMA Double-Buffering**: prepare the next frame in a second hardware buffer while DMA transmits the current frame so `render_*_async` never has to wait even on very long strips.
 
 ---
 
